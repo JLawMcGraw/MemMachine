@@ -10,6 +10,7 @@ episode_store:
 
 episodic_memory:
   long_term_memory:
+    backend: declarative
     embedder: openai_embedder
     reranker: identity_reranker
     vector_graph_store: neo4j_storage
@@ -17,16 +18,22 @@ episodic_memory:
     llm_model: openai_model
     message_capacity: 500
 
+retrieval_agent:
+  llm_model: openai_model
+  reranker: identity_reranker
+
 semantic_memory:
   llm_model: openai_model
   embedding_model: openai_embedder
   database: profile_storage
+  # Semantic memory is disabled when config_database is missing
+  config_database: profile_storage
 
 session_manager:
   database: profile_storage
 
 prompt:
-  profile:
+  default_project_categories:
     - profile_prompt
 
 resources:
@@ -43,7 +50,7 @@ resources:
       provider: neo4j
       config:
         uri: '${NEO4J_URI}'
-        username: ${NEO4J_USER}
+        user: ${NEO4J_USER}
         password: ${NEO4J_PASSWORD}
   embedders:
     openai_embedder:
@@ -57,7 +64,7 @@ resources:
     openai_model:
       provider: openai-responses
       config:
-        model: "gpt-4o-mini"
+        model: "gpt-6-luna"
         api_key: ${OPENAI_API_KEY}
         base_url: "https://api.openai.com/v1"
   rerankers:

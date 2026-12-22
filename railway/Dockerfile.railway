@@ -19,8 +19,12 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY packages/ packages/
 
+# .git is not in the build context, so the version cannot be read from it
+ARG SCM_VERSION="0.0.0"
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${SCM_VERSION}
+
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --package memmachine-server --no-install-workspace --no-editable --no-dev
+    uv sync --frozen --package memmachine-server --no-install-workspace --no-editable --no-dev --extra postgres
 
 COPY . .
 
@@ -30,7 +34,7 @@ COPY railway/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --package memmachine-server --no-editable --no-dev
+    uv sync --frozen --package memmachine-server --no-editable --no-dev --extra postgres
 
 FROM python:3.12-slim AS final
 
@@ -46,6 +50,8 @@ COPY --from=builder /app/config.yaml.template /app/config.yaml.template
 COPY --from=builder /app/entrypoint.sh /app/entrypoint.sh
 
 ENV PATH="/app/.venv/bin:$PATH"
+ENV HOST=0.0.0.0
+ENV MEMORY_CONFIG=/app/config.yaml
 
 RUN python -c "import nltk; nltk.download('punkt_tab'); nltk.download('stopwords')"
 
