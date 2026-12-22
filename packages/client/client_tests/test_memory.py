@@ -2,6 +2,7 @@
 
 from typing import cast
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 import requests
@@ -9,6 +10,9 @@ from memmachine_common.api import EpisodeType
 from memmachine_common.api.spec import AddMemoryResult, SearchResult
 
 from memmachine_client import MemMachineClient, Memory
+
+EPISODE_UID_1 = "550e8400-e29b-41d4-a716-446655440001"
+EPISODE_UID_2 = "550e8400-e29b-41d4-a716-446655440002"
 
 
 class TestMemory:
@@ -62,12 +66,12 @@ class TestMemory:
     def test_init_missing_org_id_raises_error(self, mock_client):
         """Test that missing org_id raises TypeError."""
         with pytest.raises(TypeError, match=r"missing.*required.*argument.*org_id"):
-            Memory(client=mock_client, project_id="test_project")  # type: ignore[call-arg]
+            Memory(client=mock_client, project_id="test_project")  # type: ignore[call-arg]  # ty: ignore[missing-argument]
 
     def test_init_missing_project_id_raises_error(self, mock_client):
         """Test that missing project_id raises TypeError."""
         with pytest.raises(TypeError, match=r"missing.*required.*argument.*project_id"):
-            Memory(client=mock_client, org_id="test_org")  # type: ignore[call-arg]
+            Memory(client=mock_client, org_id="test_org")  # type: ignore[call-arg]  # ty: ignore[missing-argument]
 
     def test_init_with_string_ids(self, mock_client):
         """Test Memory initialization with string IDs."""
@@ -102,7 +106,7 @@ class TestMemory:
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
         mock_response.json.return_value = {
-            "results": [{"uid": "memory_123"}, {"uid": "memory_456"}]
+            "results": [{"uid": EPISODE_UID_1}, {"uid": EPISODE_UID_2}]
         }
         mock_client.request.return_value = mock_response
 
@@ -122,7 +126,7 @@ class TestMemory:
         assert isinstance(result, list)
         assert len(result) > 0
         assert isinstance(result[0], AddMemoryResult)
-        assert result[0].uid == "memory_123"
+        assert result[0].uid == UUID(EPISODE_UID_1)
         mock_client.request.assert_called_once()
         call_args = mock_client.request.call_args
         assert call_args[0][0] == "POST"
@@ -151,7 +155,7 @@ class TestMemory:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
-        mock_response.json.return_value = {"results": [{"uid": "memory_123"}]}
+        mock_response.json.return_value = {"results": [{"uid": EPISODE_UID_1}]}
         mock_client.request.return_value = mock_response
 
         memory = Memory(
@@ -167,7 +171,7 @@ class TestMemory:
         assert isinstance(result, list)
         assert len(result) > 0
         assert isinstance(result[0], AddMemoryResult)
-        assert result[0].uid == "memory_123"
+        assert result[0].uid == UUID(EPISODE_UID_1)
 
         call_args = mock_client.request.call_args
         json_data = call_args[1]["json"]
@@ -183,7 +187,7 @@ class TestMemory:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
-        mock_response.json.return_value = {"results": [{"uid": "memory_123"}]}
+        mock_response.json.return_value = {"results": [{"uid": EPISODE_UID_1}]}
         mock_client.request.return_value = mock_response
 
         memory = Memory(
@@ -213,7 +217,7 @@ class TestMemory:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
-        mock_response.json.return_value = {"results": [{"uid": "memory_123"}]}
+        mock_response.json.return_value = {"results": [{"uid": EPISODE_UID_1}]}
         mock_client.request.return_value = mock_response
 
         memory = Memory(
@@ -236,7 +240,7 @@ class TestMemory:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
-        mock_response.json.return_value = {"results": [{"uid": "memory_123"}]}
+        mock_response.json.return_value = {"results": [{"uid": EPISODE_UID_1}]}
         mock_client.request.return_value = mock_response
 
         memory = Memory(
@@ -266,7 +270,7 @@ class TestMemory:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.raise_for_status = Mock()
-        mock_response.json.return_value = {"results": [{"uid": "memory_123"}]}
+        mock_response.json.return_value = {"results": [{"uid": EPISODE_UID_1}]}
         mock_client.request.return_value = mock_response
 
         memory = Memory(
@@ -462,6 +466,54 @@ class TestMemory:
         assert json_data["agent_mode"] is False
         assert "category='work'" in json_data["filter"]
         assert call_args[1]["timeout"] == 15
+
+    def test_search_with_filter_string(self, mock_client):
+        """Test search with raw filter string."""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"status": 0, "content": {}}
+        mock_response.raise_for_status = Mock()
+        mock_client.request.return_value = mock_response
+
+        memory = Memory(
+            client=mock_client,
+            org_id="test_org",
+            project_id="test_project",
+            metadata={"agent_id": "agent1", "user_id": "user1"},
+        )
+
+        memory.search("query", filter='metadata.category = "work"')
+
+        call_args = mock_client.request.call_args
+        json_data = call_args[1]["json"]
+        filter_str = json_data["filter"]
+        assert "metadata.user_id='user1'" in filter_str
+        assert "metadata.agent_id='agent1'" in filter_str
+        assert '(metadata.category = "work")' in filter_str
+
+    def test_list_with_filter_string(self, mock_client):
+        """Test list with raw filter string."""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"status": 0, "content": {}}
+        mock_response.raise_for_status = Mock()
+        mock_client.request.return_value = mock_response
+
+        memory = Memory(
+            client=mock_client,
+            org_id="test_org",
+            project_id="test_project",
+            metadata={"agent_id": "agent1", "user_id": "user1"},
+        )
+
+        memory.list(filter='metadata.category = "work"')
+
+        call_args = mock_client.request.call_args
+        json_data = call_args[1]["json"]
+        filter_str = json_data["filter"]
+        assert "metadata.user_id='user1'" in filter_str
+        assert "metadata.agent_id='agent1'" in filter_str
+        assert '(metadata.category = "work")' in filter_str
 
     def test_search_with_filters(self, mock_client):
         """Test search with filter dictionary."""
@@ -975,7 +1027,7 @@ class TestMemory:
             project_id="test_project",
         )
 
-        episodic_id = "episode_123"
+        episodic_id = EPISODE_UID_1
         result = memory.delete_episodic(episodic_id=episodic_id)
 
         assert result is True
@@ -987,6 +1039,23 @@ class TestMemory:
         assert json_data["org_id"] == "test_org"
         assert json_data["project_id"] == "test_project"
         assert json_data["episodic_id"] == episodic_id
+
+    def test_delete_episodic_with_ids_only(self, mock_client):
+        """Batch deletion should omit the unused single ID."""
+        mock_response = Mock()
+        mock_response.raise_for_status = Mock()
+        mock_client.request.return_value = mock_response
+        memory = Memory(
+            client=mock_client,
+            org_id="test_org",
+            project_id="test_project",
+        )
+
+        assert memory.delete_episodic(episodic_ids=[EPISODE_UID_1]) is True
+
+        json_data = mock_client.request.call_args.kwargs["json"]
+        assert json_data["episodic_ids"] == [EPISODE_UID_1]
+        assert "episodic_id" not in json_data
 
     def test_delete_episodic_with_timeout(self, mock_client):
         """Test delete_episodic with custom timeout."""
@@ -1001,7 +1070,7 @@ class TestMemory:
             project_id="test_project",
         )
 
-        result = memory.delete_episodic(episodic_id="episode_123", timeout=60)
+        result = memory.delete_episodic(episodic_id=EPISODE_UID_1, timeout=60)
 
         assert result is True
         call_args = mock_client.request.call_args
@@ -1022,7 +1091,7 @@ class TestMemory:
         )
 
         with pytest.raises(requests.RequestException):
-            memory.delete_episodic(episodic_id="episode_123")
+            memory.delete_episodic(episodic_id=EPISODE_UID_1)
 
     def test_delete_episodic_client_closed(self, mock_client):
         """Test delete_episodic raises RuntimeError when client is closed."""
@@ -1036,7 +1105,7 @@ class TestMemory:
         with pytest.raises(
             RuntimeError, match="Cannot delete episodic memory: client has been closed"
         ):
-            memory.delete_episodic(episodic_id="episode_123")
+            memory.delete_episodic(episodic_id=EPISODE_UID_1)
 
     def test_delete_semantic_success(self, mock_client):
         """Test successful deletion of semantic memory."""
@@ -1172,14 +1241,14 @@ class TestMemory:
             feature="favorite_food",
             value="pizza",
             feature_metadata={"source": "conversation"},
-            citations=["ep1", "ep2"],
+            citations=[EPISODE_UID_1, EPISODE_UID_2],
         )
 
         assert result == "feature_456"
         call_args = mock_client.request.call_args
         json_data = call_args[1]["json"]
         assert json_data["feature_metadata"] == {"source": "conversation"}
-        assert json_data["citations"] == ["ep1", "ep2"]
+        assert json_data["citations"] == [EPISODE_UID_1, EPISODE_UID_2]
 
     def test_add_feature_http_error(self, mock_client):
         """Test add_feature handles HTTP errors correctly."""
@@ -1274,7 +1343,7 @@ class TestMemory:
             "value": "pizza",
             "metadata": {
                 "id": "feature_123",
-                "citations": ["ep1", "ep2"],
+                "citations": [EPISODE_UID_1, EPISODE_UID_2],
                 "other": None,
             },
         }
@@ -1289,7 +1358,7 @@ class TestMemory:
         result = memory.get_feature(feature_id="feature_123", load_citations=True)
 
         assert result is not None
-        assert result.metadata.citations == ["ep1", "ep2"]
+        assert result.metadata.citations == [UUID(EPISODE_UID_1), UUID(EPISODE_UID_2)]
         call_args = mock_client.request.call_args
         json_data = call_args[1]["json"]
         assert json_data["load_citations"] is True

@@ -1,18 +1,23 @@
 """Storage configuration models."""
 
+from collections.abc import Mapping
 from enum import StrEnum
-from typing import ClassVar, Self
+from pathlib import Path
+from typing import Any, ClassVar, Self
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from memmachine_server.common.configuration.mixin_confs import (
+    ApiKeyMixin,
+    MetricsFactoryIdMixin,
     PasswordMixin,
+    WithValueFromEnv,
     YamlSerializableMixin,
 )
 
 
-class Neo4jConf(YamlSerializableMixin, PasswordMixin):
+class Neo4jConf(MetricsFactoryIdMixin, YamlSerializableMixin, PasswordMixin):
     """Configuration options for a Neo4j instance."""
 
     uri: str = Field(default="", description="Neo4j database URI")
@@ -225,14 +230,207 @@ class NebulaGraphConf(YamlSerializableMixin, PasswordMixin):
         return self.hosts
 
 
-class SqlAlchemyConf(YamlSerializableMixin, PasswordMixin):
+class QdrantConf(MetricsFactoryIdMixin, YamlSerializableMixin, ApiKeyMixin):
+    """Configuration options for a Qdrant instance."""
+
+    host: str = Field(
+        default="localhost",
+        description="Qdrant server host",
+    )
+    port: int = Field(
+        default=6333,
+        description="Qdrant REST port",
+    )
+    grpc_port: int = Field(
+        default=6334,
+        description="Qdrant gRPC port",
+    )
+    prefer_grpc: bool = Field(
+        default=False,
+        description="Whether to use gRPC for Qdrant communication",
+    )
+    https: bool = Field(
+        default=False,
+        description="Whether to use HTTPS/TLS for Qdrant communication",
+    )
+    pool_size: int | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Most connections each client opens to a remote Qdrant; requests "
+            "beyond it wait for a free one. Idle connections are kept up to this "
+            "number instead of 20, so fewer are closed and reopened under load. "
+            "With prefer_grpc, also the number of gRPC channels, on localhost "
+            "too. Over HTTP, no effect on localhost. Unset keeps the client's "
+            "defaults: 100 connections, 20 kept idle, 3 gRPC channels."
+        ),
+    )
+    request_timeout_seconds: int = Field(
+        default=30,
+        gt=0,
+        description="Seconds a request to Qdrant may take before the client gives up.",
+    )
+
+
+class MilvusConf(MetricsFactoryIdMixin, YamlSerializableMixin, WithValueFromEnv):
+    """Configuration options for a Milvus instance."""
+
+    uri: str = Field(
+        default="http://localhost:19530",
+        description="URL of the Milvus server or Zilliz Cloud endpoint.",
+    )
+    token: SecretStr = Field(
+        default=SecretStr(""),
+        description=(
+            "Milvus auth token. Can reference an environment variable using "
+            "$ENV_NAME syntax."
+        ),
+    )
+    db_name: str = Field(
+        default="",
+        description="Optional Milvus database name.",
+    )
+    request_timeout_seconds: int = Field(
+        default=30,
+        gt=0,
+        description="Seconds a request to Milvus may take before the client gives up.",
+    )
+    max_varchar_length: int = Field(
+        default=65535,
+        gt=0,
+        description=(
+            "Bytes a declared string property can hold: the length of its "
+            "VARCHAR field. Milvus refuses a length above its "
+            "proxy.maxVarCharLength, 65535 unless the server sets it otherwise. "
+            "A native collection keeps the length it was created with."
+        ),
+    )
+    purge_batch_size: int = Field(
+        default=10000,
+        gt=0,
+        description=(
+            "The most entities one purge round lists and deletes. Milvus refuses "
+            "a query whose limit exceeds its "
+            "quotaAndLimits.limits.maxQueryResultWindow, 16384 unless the server "
+            "sets it otherwise."
+        ),
+    )
+
+    @field_validator("uri", mode="before")
+    @classmethod
+    def resolve_uri(cls, v: str) -> str:
+        """Resolve environment variable references in the URI."""
+        resolved = cls._resolve_env(v)
+        if not isinstance(resolved, str):
+            raise TypeError("Milvus URI must be a string")
+        # pymilvus serves a URI ending in .db with Milvus Lite, a separate
+        # engine with its own behavior, so such a URI is refused.
+        if resolved.endswith(".db"):
+            raise ValueError(
+                f"Milvus URI {resolved!r} names a Milvus Lite file, which is not "
+                "supported; use a server URI such as http://localhost:19530"
+            )
+        return resolved
+
+    @field_validator("token", mode="before")
+    @classmethod
+    def resolve_token(cls, v: SecretStr | str) -> SecretStr | str | None:
+        """Resolve environment variable references in the token."""
+        return cls._resolve_env_secret(v)
+
+    @field_validator("db_name", mode="before")
+    @classmethod
+    def resolve_db_name(cls, v: str) -> str:
+        """Resolve environment variable references in the database name."""
+        resolved = cls._resolve_env(v)
+        if not isinstance(resolved, str):
+            raise TypeError("Milvus database name must be a string")
+        return resolved
+
+    @model_validator(mode="after")
+    def validate_milvus_conf(self) -> Self:
+        """Validate Milvus configuration."""
+        if not self.uri:
+            raise ValueError("MilvusConf requires a non-empty 'uri'")
+        return self
+
+
+class SQLiteVectorStoreEngine(StrEnum):
+    """Supported vector search engine providers for SQLiteVectorStore."""
+
+    USEARCH = "usearch"
+    HNSWLIB = "hnswlib"
+
+
+class SQLiteVectorStoreConf(YamlSerializableMixin):
+    """Configuration options for the SQLite-backed VectorStore."""
+
+    path: str = Field(
+        ...,
+        description=(
+            "SQLite database file path, relative to the configuration file's "
+            "directory unless absolute"
+        ),
+    )
+    vector_search_engine: SQLiteVectorStoreEngine = Field(
+        default=SQLiteVectorStoreEngine.USEARCH,
+        description="Backing vector search engine provider",
+    )
+    index_directory: str | None = Field(
+        default=None,
+        description=(
+            "Directory used to persist ANN index files, relative to the "
+            "configuration file's directory unless absolute. "
+            "If None, indexes are kept in-memory only and are lost on restart."
+        ),
+    )
+    save_threshold: int = Field(
+        default=1000,
+        description=(
+            "Number of search-engine operations before the index is auto-saved "
+            "to `index_directory`. Only relevant when `index_directory` is set."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_path(self) -> Self:
+        if not self.path:
+            raise ValueError("SQLiteVectorStoreConf requires a non-empty 'path'")
+        return self
+
+
+class SQLiteVecVectorStoreConf(YamlSerializableMixin):
+    """Configuration options for the SQLite + sqlite-vec VectorStore."""
+
+    path: str = Field(
+        ...,
+        description=(
+            "SQLite database file path, relative to the configuration file's "
+            "directory unless absolute"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_path(self) -> Self:
+        if not self.path:
+            raise ValueError("SQLiteVecVectorStoreConf requires a non-empty 'path'")
+        return self
+
+
+class SqlAlchemyConf(MetricsFactoryIdMixin, YamlSerializableMixin, PasswordMixin):
     """Configuration for SQLAlchemy-backed relational databases."""
 
     dialect: str = Field(..., description="SQL dialect")
     driver: str = Field(..., description="SQLAlchemy driver")
 
     host: str | None = Field(default=None, description="DB connection host")
-    path: str | None = Field(default=None, description="DB file path")
+    path: str | None = Field(
+        default=None,
+        description=(
+            "DB file path, relative to the configuration file's directory "
+            "unless absolute"
+        ),
+    )
     port: int | None = Field(default=None, description="DB connection port")
     user: str | None = Field(default=None, description="DB username")
     password: SecretStr | None = Field(
@@ -284,6 +482,25 @@ class SqlAlchemyConf(YamlSerializableMixin, PasswordMixin):
             "that were reset server-side. Internal default is False."
         ),
     )
+    command_timeout: float | None = Field(
+        default=60.0,
+        description=(
+            "Seconds a single statement may run before the driver cancels it "
+            "(asyncpg only). Without it a connection whose peer has stopped "
+            "responding is not an error but a wait: the kernel retransmits with "
+            "exponential backoff for around fifteen minutes, and the request - "
+            "including `pool_pre_ping`'s own liveness check, which is written "
+            "into the same dead socket - blocks for all of it. Set to null to "
+            "restore the unbounded behaviour."
+        ),
+    )
+    connect_timeout: float | None = Field(
+        default=10.0,
+        description=(
+            "Seconds to wait for a new connection to be established "
+            "(asyncpg only). Set to null to wait indefinitely."
+        ),
+    )
 
     @property
     def schema_part(self) -> str:
@@ -326,6 +543,11 @@ class SqlAlchemyConf(YamlSerializableMixin, PasswordMixin):
     def validate_sqlite(self) -> Self:
         if self.dialect == "sqlite" and not self.path:
             raise ValueError("SQLite requires a non-empty 'path'")
+        if self.dialect == "sqlite" and self.path == ":memory:":
+            raise ValueError(
+                "SQLite requires the 'path' of a database file: each connection "
+                "to in-memory SQLite gets a separate database"
+            )
         return self
 
 
@@ -333,7 +555,15 @@ class SupportedDB(StrEnum):
     """Supported database providers."""
 
     # <-- Add these annotations so mypy knows these attributes exist
-    conf_cls: type[Neo4jConf] | type[SqlAlchemyConf] | type[NebulaGraphConf]
+    conf_cls: (
+        type[Neo4jConf]
+        | type[SqlAlchemyConf]
+        | type[NebulaGraphConf]
+        | type[QdrantConf]
+        | type[MilvusConf]
+        | type[SQLiteVectorStoreConf]
+        | type[SQLiteVecVectorStoreConf]
+    )
     dialect: str | None
     driver: str | None
 
@@ -341,11 +571,26 @@ class SupportedDB(StrEnum):
     POSTGRES = ("postgres", SqlAlchemyConf, "postgresql", "asyncpg")
     SQLITE = ("sqlite", SqlAlchemyConf, "sqlite", "aiosqlite")
     NEBULA_GRAPH = ("nebula_graph", NebulaGraphConf, None, None)
+    QDRANT = ("qdrant", QdrantConf, None, None)
+    MILVUS = ("milvus", MilvusConf, None, None)
+    SQLITE_VECTOR_STORE = ("sqlite_vector_store", SQLiteVectorStoreConf, None, None)
+    SQLITE_VEC_VECTOR_STORE = (
+        "sqlite_vec_vector_store",
+        SQLiteVecVectorStoreConf,
+        None,
+        None,
+    )
 
     def __new__(
         cls,
         value: str,
-        conf_cls: type[Neo4jConf] | type[SqlAlchemyConf] | type[NebulaGraphConf],
+        conf_cls: type[Neo4jConf]
+        | type[SqlAlchemyConf]
+        | type[NebulaGraphConf]
+        | type[QdrantConf]
+        | type[MilvusConf]
+        | type[SQLiteVectorStoreConf]
+        | type[SQLiteVecVectorStoreConf],
         dialect: str | None,
         driver: str | None,
     ) -> Self:
@@ -366,27 +611,23 @@ class SupportedDB(StrEnum):
             f"Unsupported provider '{provider}'. Supported providers are: {valid}"
         )
 
-    def build_config(self, conf: dict) -> Neo4jConf | SqlAlchemyConf | NebulaGraphConf:
-        if self is SupportedDB.NEO4J:
-            return self.conf_cls(**conf)
-        if self is SupportedDB.NEBULA_GRAPH:
-            return self.conf_cls(**conf)
-        # Relational DBs (PostgreSQL, SQLite)
-        if self.dialect is None or self.driver is None:
-            raise ValueError(
-                f"Provider '{self.value}' must define both 'dialect' and 'driver' "
-                "to build a SQLAlchemy configuration."
-            )
-        conf_copy = {**conf, "dialect": self.dialect, "driver": self.driver}
-        return SqlAlchemyConf(**conf_copy)  # type: ignore[arg-type]
-
-    @property
-    def is_neo4j(self) -> bool:
-        return self is SupportedDB.NEO4J
-
-    @property
-    def is_nebula_graph(self) -> bool:
-        return self is SupportedDB.NEBULA_GRAPH
+    def build_config(
+        self, conf: dict[str, Any]
+    ) -> (
+        Neo4jConf
+        | SqlAlchemyConf
+        | NebulaGraphConf
+        | QdrantConf
+        | MilvusConf
+        | SQLiteVectorStoreConf
+        | SQLiteVecVectorStoreConf
+    ):
+        extra: dict[str, Any] = {}
+        if self.dialect is not None:
+            extra["dialect"] = self.dialect
+        if self.driver is not None:
+            extra["driver"] = self.driver
+        return self.conf_cls(**{**conf, **extra})
 
 
 class DatabasesConf(BaseModel):
@@ -395,6 +636,10 @@ class DatabasesConf(BaseModel):
     neo4j_confs: dict[str, Neo4jConf] = {}
     relational_db_confs: dict[str, SqlAlchemyConf] = {}
     nebula_graph_confs: dict[str, NebulaGraphConf] = {}
+    qdrant_confs: dict[str, QdrantConf] = {}
+    milvus_confs: dict[str, MilvusConf] = {}
+    sqlite_vector_store_confs: dict[str, SQLiteVectorStoreConf] = {}
+    sqlite_vec_vector_store_confs: dict[str, SQLiteVecVectorStoreConf] = {}
 
     PROVIDER_KEY: ClassVar[str] = "provider"
     CONFIG_KEY: ClassVar[str] = "config"
@@ -404,6 +649,10 @@ class DatabasesConf(BaseModel):
     POSTGRESQL: ClassVar[str] = "postgresql"
     SQLITE: ClassVar[str] = "sqlite"
     NEBULA_GRAPH: ClassVar[str] = "nebula_graph"
+    QDRANT: ClassVar[str] = "qdrant"
+    MILVUS: ClassVar[str] = "milvus"
+    SQLITE_VECTOR_STORE: ClassVar[str] = "sqlite_vector_store"
+    SQLITE_VEC_VECTOR_STORE: ClassVar[str] = "sqlite_vec_vector_store"
     DIALECT: ClassVar[str] = "dialect"
 
     def to_yaml_dict(self) -> dict:
@@ -431,11 +680,19 @@ class DatabasesConf(BaseModel):
         for database_id, conf in self.relational_db_confs.items():
             add_database(database_id, self.RELATIONAL_DB, conf.to_yaml_dict())
 
-        for database_id, conf in self.nebula_graph_confs.items():
-            databases[database_id] = {
-                self.PROVIDER_KEY: self.NEBULA_GRAPH,
-                self.CONFIG_KEY: conf.to_yaml_dict(),
-            }
+        single_provider_confs: list[tuple[str, Mapping[str, YamlSerializableMixin]]] = [
+            (self.NEBULA_GRAPH, self.nebula_graph_confs),
+            (self.QDRANT, self.qdrant_confs),
+            (self.MILVUS, self.milvus_confs),
+            (self.SQLITE_VECTOR_STORE, self.sqlite_vector_store_confs),
+            (self.SQLITE_VEC_VECTOR_STORE, self.sqlite_vec_vector_store_confs),
+        ]
+        for provider, confs in single_provider_confs:
+            for database_id, conf in confs.items():
+                databases[database_id] = {
+                    self.PROVIDER_KEY: provider,
+                    self.CONFIG_KEY: conf.to_yaml_dict(),
+                }
 
         return databases
 
@@ -450,9 +707,23 @@ class DatabasesConf(BaseModel):
         if isinstance(databases, cls):
             return databases
 
-        neo4j_dict = {}
-        relational_db_dict = {}
-        nebula_graph_dict = {}
+        neo4j_dict: dict[str, Neo4jConf] = {}
+        relational_db_dict: dict[str, SqlAlchemyConf] = {}
+        nebula_graph_dict: dict[str, NebulaGraphConf] = {}
+        qdrant_dict: dict[str, QdrantConf] = {}
+        milvus_dict: dict[str, MilvusConf] = {}
+        sqlite_vector_store_dict: dict[str, SQLiteVectorStoreConf] = {}
+        sqlite_vec_vector_store_dict: dict[str, SQLiteVecVectorStoreConf] = {}
+
+        conf_cls_to_dict: dict[type, dict] = {
+            Neo4jConf: neo4j_dict,
+            SqlAlchemyConf: relational_db_dict,
+            NebulaGraphConf: nebula_graph_dict,
+            QdrantConf: qdrant_dict,
+            MilvusConf: milvus_dict,
+            SQLiteVectorStoreConf: sqlite_vector_store_dict,
+            SQLiteVecVectorStoreConf: sqlite_vec_vector_store_dict,
+        }
 
         for database_id, resource_definition in databases.items():
             provider_str = resource_definition.get(cls.PROVIDER_KEY)
@@ -460,16 +731,46 @@ class DatabasesConf(BaseModel):
 
             provider = SupportedDB.from_provider(provider_str)
             config_obj = provider.build_config(conf)
-
-            if provider.is_neo4j:
-                neo4j_dict[database_id] = config_obj
-            elif provider.is_nebula_graph:
-                nebula_graph_dict[database_id] = config_obj
-            else:
-                relational_db_dict[database_id] = config_obj
+            conf_cls_to_dict[provider.conf_cls][database_id] = config_obj
 
         return cls(
             neo4j_confs=neo4j_dict,
             relational_db_confs=relational_db_dict,
             nebula_graph_confs=nebula_graph_dict,
+            qdrant_confs=qdrant_dict,
+            milvus_confs=milvus_dict,
+            sqlite_vector_store_confs=sqlite_vector_store_dict,
+            sqlite_vec_vector_store_confs=sqlite_vec_vector_store_dict,
+        )
+
+    def resolve_paths(self, directory: Path) -> Self:
+        """Return a copy whose relative SQLite paths are taken relative to the directory."""
+
+        def resolve(path: str) -> str:
+            return str(directory / path)
+
+        return self.model_copy(
+            update={
+                "relational_db_confs": {
+                    database_id: conf.model_copy(update={"path": resolve(conf.path)})
+                    if conf.dialect == "sqlite" and conf.path
+                    else conf
+                    for database_id, conf in self.relational_db_confs.items()
+                },
+                "sqlite_vector_store_confs": {
+                    database_id: conf.model_copy(
+                        update={
+                            "path": resolve(conf.path),
+                            "index_directory": resolve(conf.index_directory)
+                            if conf.index_directory
+                            else conf.index_directory,
+                        }
+                    )
+                    for database_id, conf in self.sqlite_vector_store_confs.items()
+                },
+                "sqlite_vec_vector_store_confs": {
+                    database_id: conf.model_copy(update={"path": resolve(conf.path)})
+                    for database_id, conf in self.sqlite_vec_vector_store_confs.items()
+                },
+            }
         )

@@ -15,6 +15,10 @@ NC='\033[0m' # No Color
 
 is_first_run=false
 
+# COMPOSE_PROFILES from the caller's shell, captured before .env is sourced.
+# It would override .env in Compose, so start_services pins .env's value.
+SHELL_COMPOSE_PROFILES="${COMPOSE_PROFILES-}"
+
 ## Function to run a command with a timeout
 timeout() {
     local duration=$1
@@ -120,6 +124,63 @@ check_env_file() {
     else
         print_success ".env file found"
     fi
+    ensure_compose_profile
+}
+
+# An .env from before the backend profiles has no COMPOSE_PROFILES, which would
+# start neither Neo4j nor Qdrant. Add one matching the existing configuration.yml
+# (an active vector_graph_store means declarative), or event for a fresh setup.
+ensure_compose_profile() {
+    if grep -qE '^COMPOSE_PROFILES=' .env; then
+        return 0
+    fi
+    local profile="event"
+    if [ -f "configuration.yml" ] && grep -qE '^    vector_graph_store:' configuration.yml; then
+        profile="declarative"
+    fi
+    printf '\n# Long-term memory backend (added by memmachine-compose.sh)\nCOMPOSE_PROFILES=%s\n' "$profile" >> .env
+    print_warning ".env had no COMPOSE_PROFILES; set it to '$profile' to match configuration.yml"
+}
+
+# COMPOSE_PROFILES as set in .env, unquoted. Drop an inline comment first, as
+# Compose does (a # after whitespace), so "event # qdrant" reads as "event".
+get_compose_profiles() {
+    grep -E '^COMPOSE_PROFILES=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- \
+        | sed -E 's/[[:space:]]+#.*$//' | tr -d "\"' \r"
+}
+
+# Long-term memory backend selected by COMPOSE_PROFILES in .env: declarative if
+# that profile is listed, otherwise event (the default).
+get_ltm_backend() {
+    local profiles
+    profiles=$(get_compose_profiles)
+    case ",${profiles}," in
+        *,declarative,*) echo "declarative" ;;
+        *) echo "event" ;;
+    esac
+}
+
+# Wire episodic_memory.long_term_memory for the backend. The samples are written
+# for declarative, with the event lines commented out beneath; for event, comment
+# out vector_graph_store and activate backend/vector_store/segment_store/
+# partition_registry.
+set_ltm_backend() {
+    local backend="$1"
+    if [ "$backend" != "event" ]; then
+        return 0
+    fi
+    awk '
+/^  long_term_memory:/ { in_ltm = 1; print; next }
+in_ltm && (/^  [^ #]/ || /^[^ ]/) { in_ltm = 0 }
+in_ltm && /^    vector_graph_store:/ { sub(/^    /, "    # "); print; next }
+in_ltm && /^    # (backend: event|vector_store:|segment_store:|partition_registry:)/ {
+  sub(/^    # /, "    ")
+  sub(/[ \t]+#.*$/, "")
+  print
+  next
+}
+{ print }
+' configuration.yml > configuration.yml.tmp && mv configuration.yml.tmp configuration.yml
 }
 
 # Prompt user for LLM model selection based on provider
@@ -130,8 +191,8 @@ select_llm_model() {
     case "$provider" in
         "OPENAI")
             print_prompt
-            read -p "Which OpenAI LLM model would you like to use? [gpt-4o-mini]: " llm_model
-            llm_model=$(echo "${llm_model:-gpt-4o-mini}" | tr -d '\n\r')
+            read -p "Which OpenAI LLM model would you like to use? [gpt-6-luna]: " llm_model
+            llm_model=$(echo "${llm_model:-gpt-6-luna}" | tr -d '\n\r')
             print_success "Selected OpenAI LLM model: $llm_model" >&2
             ;;
         "BEDROCK")
@@ -154,7 +215,7 @@ select_llm_model() {
             ;;
         *)
             print_warning "Unknown provider: $provider. Using default LLM model." >&2
-            llm_model="gpt-4o-mini"
+            llm_model="gpt-6-luna"
             ;;
     esac
     
@@ -262,6 +323,7 @@ generate_config_for_provider() {
         current_section = ""
         in_episodic = 0
         in_semantic = 0
+        in_retrieval = 0
         in_long_term = 0
         in_short_term = 0
     }
@@ -290,7 +352,7 @@ generate_config_for_provider() {
     }
     
     # Exit embedders/language_models when hitting another 2-space section
-    /^  [a-zA-Z_][a-zA-Z0-9_]*:$/ && !/^  (embedders|language_models):$/ && !in_episodic && !in_semantic {
+    /^  [a-zA-Z_][a-zA-Z0-9_]*:$/ && !/^  (embedders|language_models):$/ && !in_episodic && !in_semantic && !in_retrieval {
         if (in_model_section || in_embedder_section) {
             print ""
             in_model_section = 0
@@ -328,6 +390,12 @@ generate_config_for_provider() {
             in_semantic = 0
         }
         
+        if (current_section == "retrieval_agent") {
+            in_retrieval = 1
+        } else {
+            in_retrieval = 0
+        }
+
         print
         next
     }
@@ -426,6 +494,16 @@ generate_config_for_provider() {
         next
     }
     
+    # Handle retrieval_agent section - update model reference
+    in_retrieval {
+        if (/^  llm_model:/) {
+            print "  llm_model: " model_name
+            next
+        }
+        print
+        next
+    }
+
     # Default: print all other lines
     { print }
 AWK_SCRIPT
@@ -459,10 +537,15 @@ set_config_defaults() {
 /provider:/ && /postgres/ {
   vendor = "postgres"
 }
+/provider:/ && /qdrant/ {
+  vendor = "qdrant"
+}
 
 vendor == "neo4j" && /host:/ { sub(/localhost/, "neo4j") }
 vendor == "neo4j" && /uri:/ { sub(/localhost/, "neo4j") }
 vendor == "neo4j" && /password:/ { sub(/<YOUR_PASSWORD_HERE>/, neo4j_pass) }
+
+vendor == "qdrant" && /host:/ { sub(/localhost/, "qdrant") }
 
 # Handle postgres configurations
 vendor == "postgres" && /host:/ { sub(/localhost/, "postgres") }
@@ -480,24 +563,8 @@ check_config_file() {
         print_warning "configuration.yml file not found. Creating from template..."
         sleep 1
 
-        # Ask user for CPU or GPU configuration, defaulting to CPU
-        print_prompt
-        read -p "Which configuration would you like to use for the Docker Image? (CPU/GPU) [CPU]: " config_type_input
-        local config_type=$(echo "${config_type_input:-CPU}" | tr '[:lower:]' '[:upper:]')
-
-        if [ "$config_type" = "GPU" ]; then
-            CONFIG_SOURCE="sample_configs/episodic_memory_config.gpu.sample"
-            MEMMACHINE_IMAGE="memmachine/memmachine:latest-gpu"
-            print_info "GPU configuration selected."
-        else
-            if [ -n "$config_type_input" ] && [ "$config_type" != "CPU" ]; then
-                print_warning "Invalid selection. Defaulting to CPU."
-            else
-                print_info "CPU configuration selected."
-            fi
-            CONFIG_SOURCE="sample_configs/episodic_memory_config.cpu.sample"
-            MEMMACHINE_IMAGE="memmachine/memmachine:latest-cpu"
-        fi
+        CONFIG_SOURCE="sample_configs/episodic_memory_config.cpu.sample"
+        MEMMACHINE_IMAGE="memmachine/memmachine:latest"
 
         # Ask user for provider path (OpenAI, Bedrock, Ollama or OpenAI-compatible)
         print_prompt
@@ -531,6 +598,10 @@ check_config_file() {
             
             # Generate configuration file with only needed sections for the selected provider
             generate_config_for_provider "$CONFIG_SOURCE" "$provider" "$selected_llm_model" "$selected_embedding_model"
+
+            local ltm_backend=$(get_ltm_backend)
+            set_ltm_backend "$ltm_backend"
+            print_info "Long-term memory backend: $ltm_backend (COMPOSE_PROFILES in .env)"
         else
             print_error "$CONFIG_SOURCE file not found. Please create configuration.yml file manually."
             exit 1
@@ -776,6 +847,15 @@ check_required_config() {
 start_services() {
     local memmachine_image_tmp="${ENV_MEMMACHINE_IMAGE:-}"
 
+    # configuration.yml and the health checks follow .env's backend, so start
+    # exactly those profiles even if the shell exports a different value.
+    local profiles
+    profiles=$(get_compose_profiles)
+    if [ -n "$SHELL_COMPOSE_PROFILES" ] && [ "$SHELL_COMPOSE_PROFILES" != "$profiles" ]; then
+        print_warning "Ignoring COMPOSE_PROFILES='$SHELL_COMPOSE_PROFILES' from the environment; using '$profiles' from .env"
+    fi
+    export COMPOSE_PROFILES="$profiles"
+
     print_info "Pulling and starting MemMachine services..."
     
     # Determine the target image
@@ -830,18 +910,30 @@ wait_for_health() {
         exit 1
     fi
     
-    # Wait for Neo4j
-    print_info "Waiting for Neo4j to be ready..."
-    if timeout 120 bash -c "until docker exec memmachine-neo4j cypher-shell -u ${NEO4J_USER:-neo4j} -p ${NEO4J_PASSWORD:-neo4j_password} 'RETURN 1' > /dev/null 2>&1; do sleep 2; done"; then
-        print_success "Neo4j is ready"
+    # Wait for the long-term memory store; only the one COMPOSE_PROFILES
+    # selects was started.
+    if [ "$(get_ltm_backend)" = "declarative" ]; then
+        print_info "Waiting for Neo4j to be ready..."
+        if timeout 120 bash -c "until docker exec memmachine-neo4j cypher-shell -u ${NEO4J_USER:-neo4j} -p ${NEO4J_PASSWORD:-neo4j_password} 'RETURN 1' > /dev/null 2>&1; do sleep 2; done"; then
+            print_success "Neo4j is ready"
+        else
+            print_error "Neo4j failed to become ready in 120 seconds. Check container logs and configuration."
+            exit 1
+        fi
     else
-        print_error "Neo4j failed to become ready in 120 seconds. Check container logs and configuration."
-        exit 1
+        # The Qdrant image has no curl, so probe its published port from the host.
+        print_info "Waiting for Qdrant to be ready..."
+        if timeout 120 bash -c "until curl -fs http://localhost:${QDRANT_PORT:-6333}/healthz > /dev/null 2>&1; do sleep 2; done"; then
+            print_success "Qdrant is ready"
+        else
+            print_error "Qdrant failed to become ready in 120 seconds. Check container logs and configuration."
+            exit 1
+        fi
     fi
     
     # Wait for MemMachine
     print_info "Waiting for MemMachine to be ready..."
-    if timeout 120 bash -c "until curl -f http://localhost:${MEMORY_SERVER_PORT:-8080}/api/v2/health > /dev/null 2>&1; do sleep 5; done"; then
+    if timeout 120 bash -c "until curl -f http://localhost:${MEMORY_SERVER_PORT:-8080}/api/v2/ready > /dev/null 2>&1; do sleep 5; done"; then
         print_success "MemMachine is ready"
     else
         print_error "MemMachine failed to become ready in 120 seconds. Check container logs and configuration."
@@ -851,17 +943,27 @@ wait_for_health() {
 
 # Show service information
 show_service_info() {
+    local backend
+    backend=$(get_ltm_backend)
     print_success "🎉 MemMachine is now running!"
     echo ""
     echo "Service URLs:"
     echo "  📊 MemMachine API Docs: http://localhost:${MEMORY_SERVER_PORT:-8080}/docs"
-    echo "  🗄️  Neo4j Browser: http://localhost:${NEO4J_HTTP_PORT:-7474}"
-    echo "  📈 Health Check: http://localhost:${MEMORY_SERVER_PORT:-8080}/api/v2/health"
+    if [ "$backend" = "declarative" ]; then
+        echo "  🗄️  Neo4j Browser: http://localhost:${NEO4J_HTTP_PORT:-7474}"
+    else
+        echo "  🗄️  Qdrant Dashboard: http://localhost:${QDRANT_PORT:-6333}/dashboard"
+    fi
+    echo "  📈 Readiness Check: http://localhost:${MEMORY_SERVER_PORT:-8080}/api/v2/ready"
     echo "  📊 Metrics: http://localhost:${MEMORY_SERVER_PORT:-8080}/api/v2/metrics"
     echo ""
     echo "Database Access:"
     echo "  🐘 PostgreSQL: localhost:${POSTGRES_PORT:-5432} (user: ${POSTGRES_USER:-memmachine}, db: ${POSTGRES_DB:-memmachine})"
-    echo "  🔗 Neo4j Bolt: localhost:${NEO4J_PORT:-7687} (user: ${NEO4J_USER:-neo4j})"
+    if [ "$backend" = "declarative" ]; then
+        echo "  🔗 Neo4j Bolt: localhost:${NEO4J_PORT:-7687} (user: ${NEO4J_USER:-neo4j})"
+    else
+        echo "  🔎 Qdrant: localhost:${QDRANT_PORT:-6333} (REST), localhost:${QDRANT_GRPC_PORT:-6334} (gRPC)"
+    fi
     echo ""
     echo "Useful Commands:"
     echo "  📋 View logs: ${COMPOSE_CMD} logs -f"
@@ -872,49 +974,13 @@ show_service_info() {
 }
 
 build_image() {
-    local name=""
-    local force="false"
-    local gpu="false" # default to false
-    local reply=""
-    local key=""
-    local value=""
+    if [[ "$#" -gt 1 || "${1:-}" == -* ]]; then
+        print_error "Unexpected arguments to build: $*"
+        echo "Use '$0 help' for usage information"
+        exit 1
+    fi
 
-    while [[ $# -gt 0 ]]; do
-        # This section splits the key and value if they are separated by an "=" sign
-        if [[ "$1" == --* ]]; then
-            if [[ "$1" == *=* ]]; then
-                key=$(echo "$1" | cut -d '=' -f 1)
-                value=$(echo "$1" | cut -d '=' -f 2-)
-                shift
-            else
-                key="$1"
-                value="$2"
-                if [[ "$#" -ge 2 ]]; then
-                    shift 2
-                else
-                    print_error "Missing value for argument: $1"
-                    exit 1
-                fi
-            fi
-        else 
-            # If no leading "--", then this is not an option, so just use put the argument in $key
-            key="$1"
-            value=""
-            shift
-        fi
-
-        case "$key" in
-            --gpu)
-                gpu="$value"
-                ;;
-            -f|--force)
-                force="true"
-                ;;
-            *)
-                name="$key"
-                ;;
-        esac
-    done
+    local name="${1:-}"
 
     if [[ -z "$name" ]]; then
         print_info "No name specified."
@@ -922,19 +988,6 @@ build_image() {
         name="memmachine/memmachine:latest"
     fi
 
-    if [[ "$force" == "false" ]]; then
-        print_prompt
-        read -p "Building $name with '--build-arg GPU=[true|false]' (default: false): " reply
-        gpu=$(echo "${reply:-false}" | tr '[:upper:]' '[:lower:]')
-        if [[ "$gpu" != "true" && "$gpu" != "false" ]]; then
-            print_error "Invalid value for GPU: $gpu"
-            exit 1
-        fi
-    else
-        print_info "Building $name with '--build-arg GPU=$gpu'"
-    fi
-
-    # Proceed with build after validation passes
     name="${name//+/_}"
     
     # Generate PEP 440 compliant version from git describe
@@ -953,8 +1006,8 @@ build_image() {
     # Step 3: Ensure we have a valid version (fallback to 0.0.0 if empty)
     scm_version="${scm_version:-0.0.0}"
     
-    print_info "Building $name with GPU=$gpu (SCM_VERSION: $scm_version)"
-    docker build --build-arg GPU=$gpu --build-arg SCM_VERSION="$scm_version" -t "$name" .
+    print_info "Building $name (SCM_VERSION: $scm_version)"
+    docker build --build-arg SCM_VERSION="$scm_version" -t "$name" .
 }
 
 # Configure reranker settings
@@ -967,20 +1020,9 @@ configure_reranker() {
         return
     fi
 
-    local is_gpu=false
-    if [[ "$MEMMACHINE_IMAGE" == *"latest-gpu"* ]]; then
-        is_gpu=true
-    fi
-
-    if [ "$is_gpu" = true ]; then
-        print_info "Default reranker: RRF hybrid (identity + BM25 + cross-encoder)"
-        print_prompt
-        read -p "Replace cross-encoder provider? (None/Cohere/AWS) [None]: " reranker_choice
-    else
-        print_info "Default reranker: RRF hybrid (identity + BM25)"
-        print_prompt
-        read -p "Add optional neural reranker? (None/Cohere/AWS) [None]: " reranker_choice
-    fi
+    print_info "Default reranker: RRF hybrid (identity + BM25)"
+    print_prompt
+    read -p "Add optional neural reranker? (None/Cohere/AWS) [None]: " reranker_choice
 
     local reranker=$(echo "${reranker_choice:-None}" | tr '[:lower:]' '[:upper:]')
 
@@ -1004,13 +1046,9 @@ configure_reranker() {
             cohere_model=${cohere_model:-rerank-english-v3.0}
             safe_sed_inplace "/cohere_reranker_id:/,/model:/ s|model: .*|model: \"$cohere_model\"|" configuration.yml
 
-            if [ "$is_gpu" = true ]; then
-                safe_sed_inplace "s|- ce_ranker_id|- cohere_reranker_id|" configuration.yml
-            else
-                if ! grep -q "cohere_reranker_id" <(awk '/my_reranker_id:/,/^    [a-zA-Z]/' configuration.yml); then
-                    safe_sed_inplace "/reranker_ids:/,/^    [a-zA-Z]/ { /- bm_ranker_id/a\\          - cohere_reranker_id
-                    }" configuration.yml
-                fi
+            if ! grep -q "cohere_reranker_id" <(awk '/my_reranker_id:/,/^    [a-zA-Z]/' configuration.yml); then
+                safe_sed_inplace "/reranker_ids:/,/^    [a-zA-Z]/ { /- bm_ranker_id/a\\          - cohere_reranker_id
+                }" configuration.yml
             fi
             print_success "Added Cohere reranker to hybrid configuration"
             ;;
@@ -1034,13 +1072,9 @@ configure_reranker() {
             safe_sed_inplace "/aws_reranker_id:/,/model_id:/ s|model_id: .*|model_id: \"$aws_model\"|" configuration.yml
             print_success "Set AWS Bedrock reranker credentials in configuration.yml"
 
-            if [ "$is_gpu" = true ]; then
-                safe_sed_inplace "s|- ce_ranker_id|- aws_reranker_id|" configuration.yml
-            else
-                if ! grep -q "aws_reranker_id" <(awk '/my_reranker_id:/,/^    [a-zA-Z]/' configuration.yml); then
-                    safe_sed_inplace "/reranker_ids:/,/^    [a-zA-Z]/ { /- bm_ranker_id/a\\          - aws_reranker_id
-                    }" configuration.yml
-                fi
+            if ! grep -q "aws_reranker_id" <(awk '/my_reranker_id:/,/^    [a-zA-Z]/' configuration.yml); then
+                safe_sed_inplace "/reranker_ids:/,/^    [a-zA-Z]/ { /- bm_ranker_id/a\\          - aws_reranker_id
+                }" configuration.yml
             fi
             print_success "Added AWS Bedrock reranker to hybrid configuration"
             ;;
@@ -1095,7 +1129,7 @@ case "${1:-}" in
             $COMPOSE_CMD down -v
             print_success "Cleanup completed"
         else
-            print_info "Cleanup cancelled"
+            print_info "Cleanup canceled"
         fi
         ;;
     "build")
@@ -1113,12 +1147,12 @@ case "${1:-}" in
         echo "  restart                                                Restart MemMachine services"
         echo "  logs                                                   Show service logs"
         echo "  clean                                                  Remove all services and data"
-        echo "  build [<image>:<tag>] [--gpu true/false] [-f|--force]  Build a custom MemMachine image"
+        echo "  build [<image>:<tag>]                                  Build a custom MemMachine image"
         echo "  help                                                   Show this help message"
         echo ""
         echo "Provider Options:"
         echo "  OpenAI    - Uses OpenAI's GPT models and embedding models"
-        echo "             Default LLM: gpt-4o-mini"
+        echo "             Default LLM: gpt-6-luna"
         echo "             Default embedding: text-embedding-3-small"
         echo "             Requires: OpenAI API key"
         echo "  Bedrock   - Uses AWS Bedrock models"

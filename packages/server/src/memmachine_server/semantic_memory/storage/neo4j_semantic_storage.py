@@ -17,14 +17,14 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
+from uuid import UUID
 
 import numpy as np
-from neo4j import AsyncDriver, Query
+from neo4j import AsyncDriver, Query, Record
 from neo4j.graph import Node as Neo4jNode
 from pydantic import InstanceOf
 
 from memmachine_server.common.data_types import FilterValue, PropertyValue
-from memmachine_server.common.episode_store import EpisodeIdT
 from memmachine_server.common.errors import InvalidArgumentError
 from memmachine_server.common.filter.filter_parser import (
     And as FilterAnd,
@@ -47,7 +47,11 @@ from memmachine_server.common.filter.filter_parser import (
 from memmachine_server.common.filter.filter_parser import (
     Or as FilterOr,
 )
-from memmachine_server.common.neo4j_utils import coerce_datetime_to_timestamp
+from memmachine_server.common.neo4j_utils import (
+    coerce_datetime_to_timestamp,
+    value_from_neo4j,
+)
+from memmachine_server.common.utils import ensure_tz_aware
 from memmachine_server.semantic_memory.semantic_model import SemanticFeature, SetIdT
 from memmachine_server.semantic_memory.storage.storage_base import (
     FeatureIdT,
@@ -69,7 +73,7 @@ class _FeatureEntry:
     value: str
     embedding: np.ndarray
     metadata: Mapping[str, Any] | None
-    citations: Sequence[EpisodeIdT]
+    citations: Sequence[UUID]
     created_at_ts: float
     updated_at_ts: float
 
@@ -138,7 +142,7 @@ class Neo4jSemanticStorage(SemanticStorage):
         self._vector_global_lock = Lock()
         self._vector_index_creation_lock: MutableMapping[str, Lock] = {}
 
-    async def startup(self) -> None:
+    async def prepare(self) -> None:
         await self._driver.execute_query(
             _neo4j_query(
                 """
@@ -160,6 +164,10 @@ class Neo4jSemanticStorage(SemanticStorage):
         await self._backfill_embedding_dimensions()
         await self._load_set_embedding_dimensions()
         await self._ensure_existing_set_labels()
+        await self._drop_orphan_vector_indexes()
+
+    async def startup(self) -> None:
+        await self._load_set_embedding_dimensions()
         await self._hydrate_vector_index_state()
 
     async def cleanup(self) -> None:
@@ -524,7 +532,7 @@ class Neo4jSemanticStorage(SemanticStorage):
     async def add_citations(
         self,
         feature_id: FeatureIdT,
-        history_ids: Sequence[EpisodeIdT],
+        history_ids: Sequence[UUID],
     ) -> None:
         if not history_ids:
             return
@@ -563,7 +571,7 @@ class Neo4jSemanticStorage(SemanticStorage):
         set_ids: Sequence[SetIdT] | None = None,
         limit: int | None = None,
         is_ingested: bool | None = None,
-    ) -> AsyncIterator[EpisodeIdT]:
+    ) -> AsyncIterator[UUID]:
         query = ["MATCH (h:SetHistory)"]
         conditions = []
         params: dict[str, Any] = {}
@@ -575,7 +583,9 @@ class Neo4jSemanticStorage(SemanticStorage):
             params["is_ingested"] = is_ingested
         if conditions:
             query.append("WHERE " + " AND ".join(conditions))
-        query.append("RETURN h.history_id AS history_id ORDER BY h.history_id")
+        query.append(
+            "RETURN h.history_id AS history_id ORDER BY coalesce(h.episode_created_at, h.created_at), h.history_id"
+        )
         if limit is not None:
             query.append("LIMIT $limit")
             params["limit"] = limit
@@ -584,7 +594,37 @@ class Neo4jSemanticStorage(SemanticStorage):
             **params,
         )
         for record in records:
-            yield EpisodeIdT(record["history_id"])
+            yield UUID(record["history_id"])
+
+    async def get_history_registration_times(
+        self, set_id: SetIdT, history_ids: Sequence[UUID]
+    ) -> dict[UUID, datetime]:
+        if not history_ids:
+            return {}
+        records, _, _ = await self._driver.execute_query(
+            """
+            MATCH (h:SetHistory {set_id: $set_id})
+            WHERE h.history_id IN $history_ids
+            RETURN h.history_id AS history_id, h.created_at AS created_at
+            """,
+            set_id=set_id,
+            history_ids=[str(history_id) for history_id in history_ids],
+        )
+        return {
+            UUID(record["history_id"]): ensure_tz_aware(
+                cast(datetime, value_from_neo4j(record["created_at"]))
+            ).astimezone(UTC)
+            for record in records
+        }
+
+    async def get_storage_time(self) -> datetime:
+        """Read the Neo4j clock used by history creation."""
+        records, _, _ = await self._driver.execute_query(
+            "RETURN datetime() AS storage_time"
+        )
+        return ensure_tz_aware(
+            cast(datetime, value_from_neo4j(records[0]["storage_time"]))
+        ).astimezone(UTC)
 
     async def get_history_messages_count(
         self,
@@ -724,19 +764,33 @@ class Neo4jSemanticStorage(SemanticStorage):
                 continue
             yield SetIdT(str(record["set_id"]))
 
-    async def add_history_to_set(self, set_id: SetIdT, history_id: EpisodeIdT) -> None:
+    async def add_history_to_set(
+        self,
+        set_id: SetIdT,
+        history_id: UUID,
+        *,
+        created_at: datetime | None = None,
+        registered_at: datetime | None = None,
+    ) -> None:
         await self._driver.execute_query(
             """
+            WITH datetime() AS storage_now
             MERGE (h:SetHistory {set_id: $set_id, history_id: $history_id})
             ON CREATE SET h.is_ingested = false,
-                          h.created_at = $created_at
+                          h.created_at = coalesce($registered_at, storage_now),
+                          h.episode_created_at = coalesce($episode_created_at, $registered_at, storage_now)
             """,
             set_id=set_id,
             history_id=str(history_id),
-            created_at=datetime.now(UTC),
+            registered_at=ensure_tz_aware(registered_at).astimezone(UTC)
+            if registered_at is not None
+            else None,
+            episode_created_at=ensure_tz_aware(created_at).astimezone(UTC)
+            if created_at is not None
+            else None,
         )
 
-    async def delete_history(self, history_ids: Sequence[EpisodeIdT]) -> None:
+    async def delete_history(self, history_ids: Sequence[UUID]) -> None:
         if not history_ids:
             return
 
@@ -778,7 +832,7 @@ class Neo4jSemanticStorage(SemanticStorage):
         self,
         *,
         set_id: SetIdT,
-        history_ids: Sequence[EpisodeIdT],
+        history_ids: Sequence[UUID],
     ) -> None:
         if not history_ids:
             raise ValueError("No ids provided")
@@ -844,7 +898,7 @@ class Neo4jSemanticStorage(SemanticStorage):
             raise ValueError("Feature node missing identifier")
         feature_id = FeatureIdT(str(node_id))
         embedding = np.array(props.get("embedding", []), dtype=float)
-        citations = [EpisodeIdT(cid) for cid in props.get("citations", [])]
+        citations = [UUID(cid) for cid in props.get("citations", [])]
         metadata = self._parse_metadata(props)
         return _FeatureEntry(
             feature_id=feature_id,
@@ -916,7 +970,7 @@ class Neo4jSemanticStorage(SemanticStorage):
         *,
         load_citations: bool,
     ) -> SemanticFeature:
-        citations: Sequence[EpisodeIdT] | None = None
+        citations: Sequence[UUID] | None = None
         if load_citations:
             citations = list(entry.citations)
         return SemanticFeature(
@@ -1161,6 +1215,25 @@ class Neo4jSemanticStorage(SemanticStorage):
             return condition, inner_params
         raise TypeError(f"Unsupported filter expression type: {type(expr)!r}")
 
+    _KNOWN_FIELDS: frozenset[str] = frozenset(
+        {
+            "set_id",
+            "set",
+            "semantic_category_id",
+            "category_name",
+            "category",
+            "tag_id",
+            "tag",
+            "feature",
+            "feature_name",
+            "value",
+            "created_at",
+            "created_at_ts",
+            "updated_at",
+            "updated_at_ts",
+        }
+    )
+
     def _resolve_field_reference(
         self,
         alias: str,
@@ -1174,7 +1247,9 @@ class Neo4jSemanticStorage(SemanticStorage):
             key = field.split(".", 1)[1]
             prop_name = self._metadata_property_name(key)
             return f"{alias}.{prop_name}", None
-        return f"{alias}.{field}", None
+        if field in self._KNOWN_FIELDS:
+            return f"{alias}.{field}", None
+        raise ValueError(f"Unknown filter field: {field!r}")
 
     def _next_filter_param(self) -> str:
         self._filter_param_counter += 1
@@ -1192,6 +1267,18 @@ class Neo4jSemanticStorage(SemanticStorage):
 
     async def _hydrate_vector_index_state(self) -> None:
         self._vector_index_by_set.clear()
+        for record in await self._vector_index_records():
+            set_id = self._set_id_from_record(record)
+            dimensions = self._dimensions_from_record(record)
+            if set_id is not None and dimensions is not None:
+                self._vector_index_by_set[set_id] = dimensions
+
+    async def _drop_orphan_vector_indexes(self) -> None:
+        for record in await self._vector_index_records():
+            if self._set_id_from_record(record) is None:
+                await self._drop_index_if_named(record.get("name"))
+
+    async def _vector_index_records(self) -> list[Record]:
         records, _, _ = await self._driver.execute_query(
             _neo4j_query(
                 """
@@ -1203,17 +1290,7 @@ class Neo4jSemanticStorage(SemanticStorage):
             ),
             prefix=self._VECTOR_INDEX_PREFIX,
         )
-        for record in records:
-            name = record.get("name")
-            set_id = self._set_id_from_record(record)
-            dimensions = self._dimensions_from_record(record)
-
-            if set_id is None:
-                await self._drop_index_if_named(name)
-                continue
-
-            if dimensions is not None:
-                self._vector_index_by_set[set_id] = dimensions
+        return records
 
     async def _drop_index_if_named(self, name: str | None) -> None:
         if not name:

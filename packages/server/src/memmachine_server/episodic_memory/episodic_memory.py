@@ -22,6 +22,7 @@ import time
 from collections.abc import Coroutine, Iterable
 from enum import StrEnum
 from typing import cast, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, Field, InstanceOf, model_validator
 
@@ -251,14 +252,10 @@ class EpisodicMemory:
         self._closed = True
         if not self._enabled:
             return
-        tasks = []
         if self._short_term_memory:
-            tasks.append(self._short_term_memory.close())
-        if self._long_term_memory:
-            tasks.append(self._long_term_memory.close())
-        await asyncio.gather(*tasks)
+            await self._short_term_memory.close()
 
-    async def delete_episodes(self, uids: Iterable[str]) -> None:
+    async def delete_episodes(self, uids: Iterable[UUID]) -> None:
         """Delete episodes by UID."""
         if not self._enabled:
             return
@@ -275,17 +272,6 @@ class EpisodicMemory:
                 self._long_term_memory.delete_episodes(uids)
             )
         await asyncio.gather(*delete_episodes_coroutines)
-
-    async def delete_session_episodes(self) -> None:
-        """Delete all data from both session and declarative memory for this context."""
-        if not self._enabled:
-            return
-        tasks = []
-        if self._short_term_memory:
-            tasks.append(self._short_term_memory.clear_memory())
-        if self._long_term_memory:
-            tasks.append(self._long_term_memory.delete_matching_episodes())
-        await asyncio.gather(*tasks)
 
     class QueryResponse(BaseModel):
         """Aggregated search results from both long- and short-term memory."""
@@ -341,7 +327,7 @@ class EpisodicMemory:
         if self._long_term_memory is None:
             return []
 
-        return await self._long_term_memory.search_scored(
+        return await self._long_term_memory.query(
             query,
             num_episodes_limit=limit,
             expand_context=expand_context,
@@ -515,7 +501,7 @@ class EpisodicMemory:
         episodes = sorted(
             query_result.short_term_memory.episodes
             + query_result.long_term_memory.episodes,
-            key=lambda x: cast(datetime.datetime, x.created_at),
+            key=lambda x: (cast(datetime.datetime, x.created_at), x.uid),
         )
 
         finalized_query = ""

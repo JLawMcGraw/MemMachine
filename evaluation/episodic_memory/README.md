@@ -3,6 +3,7 @@
 ## Tool-Specific Prerequisites
 
 - Please ensure your `cfg.yml` file has been copied into your `episodic_memory` directory (`/memmachine/evaluation/episodic_memory/`) and renamed to `locomo_config.yaml`.
+- Install the MemMachine server with the `bedrock` extra, which the sample `locomo_config.yaml` and the LongMemEval scripts use for their AWS Bedrock reranker: `pip install -e "../../packages/server[bedrock]"` from this directory. Add the extra of any other provider your configuration uses.
 
 
 ## Running the Benchmark
@@ -11,7 +12,7 @@ Ready to go? Follow these simple steps:
 
 **A.** All commands should be run from their respective tool directory (default `evaluation/episodic_memory/`).
 
-**B.** The path to your data file, `locomo10.json`, should be updated to match its location. By default, you can find it in `/memmachine/evaluation/data/`.
+**B.** Download `locomo10.json` as described in [Datasets](../README.md#datasets), and update `path/to/locomo10.json` in the commands below to match its location.
 
 **C.** Once you have performed step 1 below, you can repeat the benchmark run by performing steps 2-4.  Once are you finished performing the benchmark, run step 5.
 

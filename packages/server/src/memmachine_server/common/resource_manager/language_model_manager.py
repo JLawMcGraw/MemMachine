@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
-import logging
-
 from pydantic import SecretStr
 
 from memmachine_server.common.configuration.language_model_conf import (
     AmazonBedrockLanguageModelConf,
     LanguageModelsConf,
+    LiteLLMLanguageModelConf,
     OpenAIChatCompletionsLanguageModelConf,
     OpenAIResponsesLanguageModelConf,
 )
 from memmachine_server.common.errors import InvalidLanguageModelError
 from memmachine_server.common.language_model.language_model import LanguageModel
+from memmachine_server.common.optional_dependencies import requires_extra
 from memmachine_server.common.resource_manager.base_manager import BaseResourceManager
-
-logger = logging.getLogger(__name__)
 
 
 class LanguageModelManager(BaseResourceManager[LanguageModel]):
@@ -39,6 +37,7 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
             name in self.conf.openai_responses_language_model_confs
             or name in self.conf.openai_chat_completions_language_model_confs
             or name in self.conf.amazon_bedrock_language_model_confs
+            or name in self.conf.litellm_language_model_confs
         )
 
     def _get_not_found_error(self, name: str) -> Exception:
@@ -51,21 +50,20 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
         names.update(self.conf.openai_responses_language_model_confs)
         names.update(self.conf.openai_chat_completions_language_model_confs)
         names.update(self.conf.amazon_bedrock_language_model_confs)
+        names.update(self.conf.litellm_language_model_confs)
         return names
 
     async def build_all(self) -> dict[str, LanguageModel]:
         """Build all configured language models and return the cache."""
         return await self.build_all_with_error_tracking(self.get_all_names())
 
-    async def get_language_model(
-        self, name: str, validate: bool = False
-    ) -> LanguageModel:
+    async def get_language_model(self, name: str) -> LanguageModel:
         """Return a named language model, building it on first access."""
-        return await self._get_resource_with_locking(name, validate=validate)
+        return await self._get_resource_with_locking(name)
 
-    async def _build_resource(self, name: str, validate: bool = False) -> LanguageModel:
+    async def _build_resource(self, name: str) -> LanguageModel:
         """Build a language model by name."""
-        return await self._build_language_model(name, validate=validate)
+        return await self._build_language_model(name)
 
     def remove_language_model(self, name: str) -> bool:
         """
@@ -84,6 +82,9 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
         if name in self.conf.amazon_bedrock_language_model_confs:
             del self.conf.amazon_bedrock_language_model_confs[name]
             removed = True
+        if name in self.conf.litellm_language_model_confs:
+            del self.conf.litellm_language_model_confs[name]
+            removed = True
         return removed
 
     def add_language_model_config(
@@ -92,14 +93,15 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
         provider: str,
         config: OpenAIResponsesLanguageModelConf
         | OpenAIChatCompletionsLanguageModelConf
-        | AmazonBedrockLanguageModelConf,
+        | AmazonBedrockLanguageModelConf
+        | LiteLLMLanguageModelConf,
     ) -> None:
         """
         Add a new language model configuration at runtime.
 
         Args:
             name: The name/id for the language model.
-            provider: The provider type ('openai-responses', 'openai-chat-completions', 'amazon-bedrock').
+            provider: The provider type ('openai-responses', 'openai-chat-completions', 'amazon-bedrock', 'litellm').
             config: The provider-specific configuration object.
 
         """
@@ -136,43 +138,34 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
                     "Expected AmazonBedrockLanguageModelConf for provider 'amazon-bedrock'"
                 )
             self.conf.amazon_bedrock_language_model_confs[name] = config
+        elif provider == "litellm":
+            from memmachine_server.common.configuration.language_model_conf import (
+                LiteLLMLanguageModelConf,
+            )
+
+            if not isinstance(config, LiteLLMLanguageModelConf):
+                raise ValueError(
+                    "Expected LiteLLMLanguageModelConf for provider 'litellm'"
+                )
+            self.conf.litellm_language_model_confs[name] = config
         else:
             raise ValueError(f"Unknown language model provider: {provider}")
 
-    @staticmethod
-    async def _validate_language_model(
-        name: str, language_model: LanguageModel
-    ) -> None:
-        """Validate that the language model is working."""
-        try:
-            logger.info("Validating language model '%s' ...", name)
-            _ = await language_model.generate_response(
-                system_prompt="a",
-                user_prompt="b",
-            )
-            logger.info("Language model '%s' is valid.", name)
-        except Exception as e:
-            raise InvalidLanguageModelError(
-                f"language model '{name}' is invalid. {e}"
-            ) from e
-
-    async def _build_language_model(
-        self, name: str, validate: bool = False
-    ) -> LanguageModel:
+    async def _build_language_model(self, name: str) -> LanguageModel:
         """Construct a language model based on provider."""
         ret: LanguageModel | None = None
         if name in self.conf.openai_responses_language_model_confs:
             ret = self._build_openai_responses_language_model(name)
-        if name in self.conf.openai_chat_completions_language_model_confs:
+        elif name in self.conf.openai_chat_completions_language_model_confs:
             ret = self._build_openai_chat_completions_language_model(name)
-        if name in self.conf.amazon_bedrock_language_model_confs:
+        elif name in self.conf.amazon_bedrock_language_model_confs:
             ret = self._build_amazon_bedrock_language_model(name)
+        elif name in self.conf.litellm_language_model_confs:
+            ret = self._build_litellm_language_model(name)
         if ret is None:
             raise InvalidLanguageModelError(
                 f"Language model with name {name} not found."
             )
-        if validate:
-            await self._validate_language_model(name, ret)
         return ret
 
     def _build_openai_responses_language_model(self, name: str) -> LanguageModel:
@@ -185,10 +178,15 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
 
         conf = self.conf.openai_responses_language_model_confs[name]
 
+        # The OpenAI SDK rejects an empty api_key, but local OpenAI-compatible
+        # endpoints (Ollama, vLLM, etc.) don't require one — supply a
+        # placeholder so the client can be constructed.
+        api_key = conf.api_key.get_secret_value() or "EMPTY"
+
         return OpenAIResponsesLanguageModel(
             OpenAIResponsesLanguageModelParams(
                 client=openai.AsyncOpenAI(
-                    api_key=conf.api_key.get_secret_value(),
+                    api_key=api_key,
                     base_url=conf.base_url,
                 ),
                 model=conf.model,
@@ -207,10 +205,15 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
 
         conf = self.conf.openai_chat_completions_language_model_confs[name]
 
+        # The OpenAI SDK rejects an empty api_key, but local OpenAI-compatible
+        # endpoints (Ollama, vLLM, etc.) don't require one — supply a
+        # placeholder so the client can be constructed.
+        api_key = conf.api_key.get_secret_value() or "EMPTY"
+
         return OpenAIChatCompletionsLanguageModel(
             OpenAIChatCompletionsLanguageModelParams(
                 client=openai.AsyncOpenAI(
-                    api_key=conf.api_key.get_secret_value(),
+                    api_key=api_key,
                     base_url=conf.base_url,
                 ),
                 model=conf.model,
@@ -220,13 +223,14 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
         )
 
     def _build_amazon_bedrock_language_model(self, name: str) -> LanguageModel:
-        import boto3
-        from botocore.config import Config
+        with requires_extra("bedrock", f"Amazon Bedrock language model '{name}'"):
+            import boto3
+            from botocore.config import Config
 
-        from memmachine_server.common.language_model.amazon_bedrock_language_model import (
-            AmazonBedrockLanguageModel,
-            AmazonBedrockLanguageModelParams,
-        )
+            from memmachine_server.common.language_model.amazon_bedrock_language_model import (
+                AmazonBedrockLanguageModel,
+                AmazonBedrockLanguageModelParams,
+            )
 
         conf = self.conf.amazon_bedrock_language_model_confs[name]
 
@@ -255,6 +259,27 @@ class LanguageModelManager(BaseResourceManager[LanguageModel]):
                 model_id=conf.model_id,
                 inference_config=conf.inference_config,
                 additional_model_request_fields=conf.additional_model_request_fields,
+                max_retry_interval_seconds=conf.max_retry_interval_seconds,
+                metrics_factory=conf.get_metrics_factory(),
+            ),
+        )
+
+    def _build_litellm_language_model(self, name: str) -> LanguageModel:
+        from memmachine_server.common.language_model.litellm_language_model import (
+            LiteLLMLanguageModel,
+            LiteLLMLanguageModelParams,
+        )
+
+        conf = self.conf.litellm_language_model_confs[name]
+
+        return LiteLLMLanguageModel(
+            LiteLLMLanguageModelParams(
+                model=conf.model,
+                api_key=conf.api_key.get_secret_value() if conf.api_key else None,
+                api_base=conf.api_base,
+                api_version=conf.api_version,
+                drop_params=conf.drop_params,
+                extra_kwargs=conf.extra_kwargs,
                 max_retry_interval_seconds=conf.max_retry_interval_seconds,
                 metrics_factory=conf.get_metrics_factory(),
             ),

@@ -11,9 +11,10 @@ This guide provides a quick and simple way to get started with the MemMachine RE
 
 ### Prerequisites
 
-Ensure your MemMachine server is running.
+Ensure your MemMachine server is running, with the schema of its databases created.
 
 ```bash
+memmachine-server prepare
 memmachine-server
 ```
 
@@ -27,7 +28,7 @@ Check for existing projects. This `POST` request returns a list of all projects 
 ```bash
 curl -X POST "http://127.0.0.1:8080/api/v2/projects/list" \
 -H "Content-Type: application/json" \
--d '{}'
+-d '{"org_id": "your-organization-id"}'
 ```
 </Step>
 <Step title="Create a Project">

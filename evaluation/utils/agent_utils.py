@@ -1,9 +1,14 @@
+import logging
 import re
 import time
 from pathlib import Path
 from typing import Any
 
 from memmachine_server.common.configuration import Configuration
+from memmachine_server.common.configuration.episodic_config import (
+    DeclarativeLongTermMemoryConf,
+)
+from memmachine_server.common.configuration.retrieval_config import OptimizedCoqConf
 from memmachine_server.common.episode_store.episode_model import episodes_to_string
 from memmachine_server.common.language_model.language_model import LanguageModel
 from memmachine_server.common.metrics_factory import PrometheusMetricsFactory
@@ -12,16 +17,21 @@ from memmachine_server.common.resource_manager.resource_manager import (
     ResourceManagerImpl,
 )
 from memmachine_server.episodic_memory import EpisodicMemory
+from memmachine_server.episodic_memory.declarative_memory import (
+    DeclarativeMemory,
+    DeclarativeMemoryParams,
+)
 from memmachine_server.episodic_memory.episodic_memory import (
     EpisodicMemoryParams,
 )
-from memmachine_server.episodic_memory.long_term_memory import (
-    LongTermMemory,
-    LongTermMemoryParams,
+from memmachine_server.episodic_memory.long_term_memory import LongTermMemory
+from memmachine_server.episodic_memory.long_term_memory.service_locator import (
+    delete_long_term_memory_storage,
 )
 from memmachine_server.retrieval_agent.agents import (
     ChainOfQueryAgent,
     MemMachineAgent,
+    RaragQueryAgent,
     SplitQueryAgent,
     ToolSelectAgent,
 )
@@ -31,6 +41,8 @@ from memmachine_server.retrieval_agent.common.agent_api import (
     QueryParam,
     QueryPolicy,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def load_eval_config(config_path: str) -> ResourceManagerImpl:
@@ -346,6 +358,9 @@ async def init_agent(
     model: LanguageModel,
     reranker: Reranker,
     agent_name: str,
+    multi_hop_decomposer: bool = False,
+    multi_hop_sub_limit: int = 20,
+    use_optimized_coq: bool = False,
 ) -> AgentToolBase:
     param: AgentToolBaseParam = AgentToolBaseParam(
         model=None,
@@ -357,11 +372,24 @@ async def init_agent(
     if agent_name == memory_agent.agent_name:
         return memory_agent
 
+    split_extra_params: dict[str, Any] = {
+        "multi_hop_decomposer": multi_hop_decomposer,
+        "multi_hop_sub_limit": multi_hop_sub_limit,
+    }
     param: AgentToolBaseParam = AgentToolBaseParam(
-        model=model, children_tools=[memory_agent], extra_params={}, reranker=reranker
+        model=model,
+        children_tools=[memory_agent],
+        extra_params=split_extra_params,
+        reranker=reranker,
     )
 
-    coq_agent: ChainOfQueryAgent = ChainOfQueryAgent(param)
+    # The ChainOfQueryAgent slot: RaragQueryAgent (optimized) when configured,
+    # otherwise the original ChainOfQueryAgent. RaragQueryAgent reports its
+    # agent_name as "ChainOfQueryAgent", so the slot name is consistent.
+    if use_optimized_coq:
+        coq_agent: AgentToolBase = RaragQueryAgent(param)
+    else:
+        coq_agent = ChainOfQueryAgent(param)
     split_agent: SplitQueryAgent = SplitQueryAgent(param)
 
     if agent_name == coq_agent.agent_name:
@@ -372,7 +400,11 @@ async def init_agent(
     param: AgentToolBaseParam = AgentToolBaseParam(
         model=model,
         children_tools=[split_agent, coq_agent, memory_agent],
-        extra_params={"default_tool_name": coq_agent.agent_name},
+        extra_params={
+            "default_tool_name": coq_agent.agent_name,
+            "multi_hop_decomposer": multi_hop_decomposer,
+            "multi_hop_sub_limit": multi_hop_sub_limit,
+        },
     )
 
     select_agent: ToolSelectAgent = ToolSelectAgent(param)
@@ -385,7 +417,7 @@ async def init_memmachine_params(
     session_id: str = "",
     agent_name: str = "ToolSelectAgent",
     message_sentence_chunking: bool = False,
-) -> tuple[EpisodicMemory, LanguageModel, AgentToolBase]:
+) -> tuple[EpisodicMemory, LanguageModel, AgentToolBase, str, str]:
     """Initialize MemMachine components from a ResourceManagerImpl.
 
     Components are resolved from the loaded configuration:
@@ -394,13 +426,26 @@ async def init_memmachine_params(
     - Reranker:           ``retrieval_agent.reranker`` (fallback:
                           ``episodic_memory.long_term_memory.reranker``)
     - Vector graph store: ``episodic_memory.long_term_memory.vector_graph_store``
-    - Agent + answer LM: ``retrieval_agent.llm_model``
+    - Agent model:        ``retrieval_agent.llm_model``
+    - Answer model:       ``retrieval_agent.answer_llm_model`` (falls back to ``llm_model``)
+
+    Returns:
+        A tuple of (memory, answer_model, query_agent, agent_model_id, answer_model_id).
+
+        The model ID strings (``agent_model_id``, ``answer_model_id``) are returned
+        for logging purposes - they are stored in evaluation results to track which
+        models were used for each experiment.
     """
     conf = resource_manager.config
     ltm_conf = conf.episodic_memory.long_term_memory
     if ltm_conf is None:
         raise ValueError(
             "episodic_memory.long_term_memory is not configured in configuration.yml"
+        )
+    if ltm_conf.backend != "declarative":
+        raise ValueError(
+            "The evaluation setup supports only the declarative long-term memory "
+            f"backend; configuration.yml selects backend={ltm_conf.backend!r}"
         )
 
     embedder_id = ltm_conf.embedder
@@ -433,15 +478,23 @@ async def init_memmachine_params(
         raise ValueError("retrieval_agent.llm_model is not set in configuration.yml")
     agent_model = await resource_manager.get_language_model(agent_model_id)
 
+    # Answer model: use answer_llm_model if set, otherwise fall back to llm_model
+    answer_model_id = (
+        conf.retrieval_agent.answer_llm_model or conf.retrieval_agent.llm_model
+    )
+    answer_model = await resource_manager.get_language_model(answer_model_id)
+
     normalized_session_id = session_id or "evaluation_session"
 
     long_term_memory = LongTermMemory(
-        LongTermMemoryParams(
-            session_id=normalized_session_id,
-            vector_graph_store=vector_graph_store,
-            embedder=embedder,
-            reranker=reranker,
-            message_sentence_chunking=message_sentence_chunking,
+        DeclarativeMemory(
+            DeclarativeMemoryParams(
+                session_id=normalized_session_id,
+                vector_graph_store=vector_graph_store,
+                embedder=embedder,
+                reranker=reranker,
+                message_sentence_chunking=message_sentence_chunking,
+            )
         )
     )
     memory = EpisodicMemory(
@@ -454,9 +507,54 @@ async def init_memmachine_params(
         ),
     )
 
-    query_agent = await init_agent(agent_model, reranker, agent_name)
+    use_optimized_coq = bool(conf.retrieval_agent.use_optimized_coq)
+    use_multi_hop_decomposer = False
+    use_multi_hop_sub_limit = 20
+    if use_optimized_coq:
+        optimized_coq = conf.retrieval_agent.optimized_coq or OptimizedCoqConf()
+        use_multi_hop_decomposer = bool(optimized_coq.multi_hop_decomposer)
+        use_multi_hop_sub_limit = int(optimized_coq.multi_hop_sub_limit)
+        logger.info(
+            "CoQ slot: RaragQueryAgent (optimized) | hop splitting: %s (sub_limit=%d)",
+            "non-LLM decomposer" if use_multi_hop_decomposer else "LLM-based",
+            use_multi_hop_sub_limit,
+        )
 
-    # Resolve again so each caller gets an independent reference (the manager caches internally)
-    answer_model = await resource_manager.get_language_model(agent_model_id)
+    query_agent = await init_agent(
+        agent_model,
+        reranker,
+        agent_name,
+        multi_hop_decomposer=use_multi_hop_decomposer,
+        multi_hop_sub_limit=use_multi_hop_sub_limit,
+        use_optimized_coq=use_optimized_coq,
+    )
 
-    return memory, answer_model, query_agent
+    return memory, answer_model, query_agent, agent_model_id, answer_model_id
+
+
+async def delete_session_episodes(
+    resource_manager: ResourceManagerImpl,
+    session_id: str,
+) -> None:
+    """Delete an evaluation session's episodes, as the server deletes a session's long-term storage."""
+    conf = resource_manager.config
+    ltm_conf = conf.episodic_memory.long_term_memory
+    if ltm_conf is None:
+        raise ValueError(
+            "episodic_memory.long_term_memory is not configured in configuration.yml"
+        )
+    reranker_id = conf.retrieval_agent.reranker or ltm_conf.reranker
+    if not (ltm_conf.vector_graph_store and ltm_conf.embedder and reranker_id):
+        raise ValueError(
+            "episodic_memory.long_term_memory needs a vector_graph_store, an "
+            "embedder, and a reranker in configuration.yml"
+        )
+    await delete_long_term_memory_storage(
+        DeclarativeLongTermMemoryConf(
+            session_id=session_id,
+            vector_graph_store=ltm_conf.vector_graph_store,
+            embedder=ltm_conf.embedder,
+            reranker=reranker_id,
+        ),
+        resource_manager,
+    )

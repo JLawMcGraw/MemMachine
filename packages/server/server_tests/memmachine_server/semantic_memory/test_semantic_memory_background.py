@@ -1,6 +1,8 @@
 """Tests for SemanticService background ingestion functionality."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -17,6 +19,7 @@ from memmachine_server.semantic_memory.semantic_model import (
 from server_tests.memmachine_server.semantic_memory.semantic_test_utils import (
     SpyEmbedder,
     add_history,
+    every_episode_is_live,
 )
 from server_tests.memmachine_server.semantic_memory.storage.in_memory_semantic_storage import (
     SemanticStorage,
@@ -34,7 +37,7 @@ async def test_service_starts_and_stops_cleanly(
     semantic_service: SemanticService,
 ):
     # When starting the service
-    await semantic_service.start()
+    await semantic_service.start(is_episode_live=every_episode_is_live)
 
     # Then the ingestion task is created
     assert semantic_service._ingestion_task is not None
@@ -53,9 +56,9 @@ async def test_start_idempotent(
     # Given a semantic service
 
     # When starting the service multiple times
-    await semantic_service.start()
+    await semantic_service.start(is_episode_live=every_episode_is_live)
     first_task = semantic_service._ingestion_task
-    await semantic_service.start()
+    await semantic_service.start(is_episode_live=every_episode_is_live)
     second_task = semantic_service._ingestion_task
 
     # Then the same task is reused
@@ -75,78 +78,37 @@ async def test_stop_when_not_started(
     assert semantic_service._ingestion_task is None
 
 
-async def test_background_ingestion_processes_messages_on_message_limit(
+async def test_background_age_trigger_uses_storage_clock(
+    semantic_service: SemanticService,
     semantic_storage: SemanticStorage,
-    episode_storage: EpisodeStorage,
-    semantic_category_retriever,
-    semantic_config_storage: SemanticConfigStorage,
-    semantic_resource_manager,
-    mock_llm_model,
-    spy_embedder: SpyEmbedder,
     monkeypatch,
 ):
-    semantic_type = semantic_category_retriever("test")[0]
+    storage_now = datetime(2025, 1, 1, tzinfo=UTC)
+    clock = AsyncMock(return_value=storage_now)
+    monkeypatch.setattr(semantic_storage, "get_storage_time", clock)
+    captured = []
 
-    from memmachine_server.semantic_memory.semantic_model import SemanticCommand
+    async def capture_sets(*, older_than, **kwargs):
+        captured.append(older_than)
+        semantic_service._is_shutting_down = True
+        if False:
+            yield "unused"
 
-    params = SemanticService.Params(
-        feature_update_interval_sec=0.05,
-        uningested_message_limit=0,
-        semantic_storage=semantic_storage,
-        episode_storage=episode_storage,
-        semantic_config_storage=semantic_config_storage,
-        resource_manager=semantic_resource_manager,
-        default_embedder=spy_embedder,
-        default_embedder_name="default_embedder",
-        default_language_model=mock_llm_model,
-        default_category_retriever=semantic_category_retriever,
-    )
-    service = SemanticService(params)
-    await service.start()
+    monkeypatch.setattr(semantic_storage, "get_history_set_ids", capture_sets)
+    monkeypatch.setattr(semantic_service, "_interruptible_sleep", AsyncMock())
 
-    commands = [
-        SemanticCommand(
-            command=SemanticCommandType.ADD,
-            feature="favorite_color",
-            tag="preferences",
-            value="blue",
-        ),
-    ]
-
-    async def mock_llm_update(*args, **kwargs):
-        return commands
+    class SkewedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return storage_now + timedelta(days=1)
 
     monkeypatch.setattr(
-        "memmachine_server.semantic_memory.semantic_ingestion.llm_feature_update",
-        mock_llm_update,
+        "memmachine_server.semantic_memory.semantic_memory.datetime",
+        SkewedDatetime,
     )
-
-    msg1 = await add_history(history_storage=episode_storage, content="I like blue")
-    await service.add_messages(set_id="user-123", history_ids=[msg1])
-
-    msg2 = await add_history(
-        history_storage=episode_storage,
-        content="Blue is my favorite",
-    )
-    await service.add_messages(set_id="user-123", history_ids=[msg2])
-
-    await asyncio.sleep(0.6)
-
-    uningested = await semantic_storage.get_history_messages_count(
-        set_ids=["user-123"],
-        is_ingested=False,
-    )
-
-    filter_str = f"set_id IN ('user-123') AND category_name IN ('{semantic_type.name}')"
-    features = await _collect_feature_set(
-        semantic_storage,
-        filter_expr=parse_filter(filter_str),
-    )
-
-    await service.stop()
-
-    assert uningested == 0, f"Expected 0 uningested messages, got {uningested}"
-    assert len(features) > 0, f"Expected features to be created, got {len(features)}"
+    await semantic_service._background_ingestion_task(every_episode_is_live)
+    clock.assert_awaited_once()
+    assert captured == [storage_now - semantic_service._feature_time_limit]
 
 
 async def test_background_ingestion_handles_errors_gracefully(
@@ -256,7 +218,7 @@ async def test_multiple_sets_processed_independently(
         default_category_retriever=semantic_category_retriever,
     )
     service = SemanticService(params)
-    await service.start()
+    await service.start(is_episode_live=every_episode_is_live)
 
     async def mock_llm_update(*args, **kwargs):
         message = kwargs.get("message_content", "")

@@ -72,28 +72,36 @@ add_memory = create_add_memory_tool(tools)
 search_memory = create_search_memory_tool(tools)
 ```
 
+The generated tools support:
+- raw search filter strings via `filter='metadata.category = "work"'`
+- `episode_type` as either an `EpisodeType` enum or a string value like `"message"`
+
 ### 3. Use in LangGraph Nodes
 
 ```python
 from langgraph.graph import StateGraph, END
+
 
 def memory_node(state: AgentState):
     # Search for relevant memories
     search_result = search_memory(
         query=state["messages"][-1].content,
         user_id=state["user_id"],
+        filter='metadata.category = "work"',
     )
 
     # Add new memory
     add_memory(
         content=state["messages"][-1].content,
         user_id=state["user_id"],
+        episode_type="message",
     )
 
     return {
         "context": search_result.get("summary", ""),
         "memory_tool_results": [search_result],
     }
+
 
 # Build graph
 workflow = StateGraph(AgentState)
@@ -106,12 +114,14 @@ workflow.add_edge("memory", END)
 
 ```python
 app = workflow.compile()
-result = app.invoke({
-    "messages": [{"content": "I like Python"}],
-    "user_id": "user123",
-    "context": "",
-    "memory_tool_results": [],
-})
+result = app.invoke(
+    {
+        "messages": [{"content": "I like Python"}],
+        "user_id": "user123",
+        "context": "",
+        "memory_tool_results": [],
+    }
+)
 ```
 
 ## Requirements

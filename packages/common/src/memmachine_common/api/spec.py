@@ -3,7 +3,8 @@
 import logging
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import regex
 from pydantic import (
@@ -39,8 +40,6 @@ logger = logging.getLogger(__name__)
 # without pulling in server-only packages.
 # --------------------------------------------------------------------------------------
 
-EpisodeIdT = str
-
 
 class ContentType(Enum):
     """Enumeration for the type of content within an Episode."""
@@ -71,14 +70,14 @@ class EpisodeEntry(BaseModel):
 class EpisodeResponse(EpisodeEntry):
     """Episode data returned in search responses."""
 
-    uid: EpisodeIdT = Field(..., description=SpecDoc.EPISODE_UID)
+    uid: UUID = Field(..., description=SpecDoc.EPISODE_UID)
     score: float | None = Field(default=None, description=SpecDoc.EPISODE_SCORE)
 
 
 class Episode(BaseModel):
     """Episode data returned in list responses."""
 
-    uid: EpisodeIdT = Field(..., description=SpecDoc.EPISODE_UID)
+    uid: UUID = Field(..., description=SpecDoc.EPISODE_UID)
     content: str = Field(..., description=SpecDoc.EPISODE_CONTENT)
     session_key: str = Field(..., description=SpecDoc.EPISODE_SESSION_KEY)
     created_at: AwareDatetime = Field(..., description=SpecDoc.EPISODE_CREATED_AT)
@@ -87,7 +86,6 @@ class Episode(BaseModel):
     produced_for_id: str | None = Field(
         default=None, description=SpecDoc.EPISODE_PRODUCED_FOR_ID
     )
-    sequence_num: int = Field(default=0, description=SpecDoc.EPISODE_SEQUENCE_NUM)
     episode_type: EpisodeType = Field(
         default=EpisodeType.MESSAGE, description=SpecDoc.EPISODE_TYPE
     )
@@ -116,7 +114,7 @@ class SemanticFeature(BaseModel):
     class Metadata(BaseModel):
         """Storage metadata for a semantic feature, including id and citations."""
 
-        citations: list[EpisodeIdT] | None = Field(
+        citations: list[UUID] | None = Field(
             default=None, description=SpecDoc.SEMANTIC_METADATA_CITATIONS
         )
         id: FeatureIdT | None = Field(
@@ -182,10 +180,26 @@ class ProjectConfig(BaseModel):
     """
     Project configuration model.
 
-    This section defines which reranker and embedder models should be used for
-    the project.  If any field is left empty (""), the system automatically falls
-    back to the globally configured defaults in the server configuration file.
+    Identifies the long-term-memory backend and the resource ids it should
+    bind to. If any string field is left empty (""), the server falls back to
+    its globally-configured defaults.
+
+    Backend selection:
+    - `backend="event"` (default for new projects): uses the server's event
+      memory, its vector store, segment store, and embedder.
+    - `backend="declarative"`: uses VectorGraphStore. Requires
+      `vector_graph_store`.
+    - Empty/null `backend`: server falls back to its parse-time default
+      (declarative, for backwards compatibility with pre-discriminator clients).
     """
+
+    backend: Annotated[
+        Literal["declarative", "event"] | None,
+        Field(
+            default=None,
+            description=("Long-term memory backend. New projects should set 'event'."),
+        ),
+    ]
 
     reranker: Annotated[
         str,
@@ -202,6 +216,15 @@ class ProjectConfig(BaseModel):
             default="",
             description=SpecDoc.EMBEDDER_ID,
             examples=Examples.EMBEDDER,
+        ),
+    ]
+
+    # Declarative-backend resource id.
+    vector_graph_store: Annotated[
+        str,
+        Field(
+            default="",
+            description="VectorGraphStore resource id (declarative backend only)",
         ),
     ]
 
@@ -279,6 +302,37 @@ class ProjectResponse(BaseModel):
             default_factory=ProjectConfig,
             description=SpecDoc.PROJECT_CONFIG,
         ),
+    ]
+
+    live: Annotated[
+        bool,
+        Field(description=SpecDoc.PROJECT_LIVE),
+    ]
+
+
+class ListProjectsSpec(BaseModel):
+    """Organization whose projects should be listed."""
+
+    org_id: Annotated[
+        SafeId,
+        Field(description=SpecDoc.ORG_ID, examples=Examples.ORG_ID),
+    ]
+
+
+class ListedProject(BaseModel):
+    """A project, as it was when it was listed."""
+
+    org_id: Annotated[
+        str,
+        Field(description=SpecDoc.ORG_ID_RETURN),
+    ]
+    project_id: Annotated[
+        str,
+        Field(description=SpecDoc.PROJECT_ID_RETURN),
+    ]
+    live: Annotated[
+        bool,
+        Field(description=SpecDoc.PROJECT_LIVE),
     ]
 
 
@@ -447,7 +501,7 @@ class AddMemoryResult(BaseModel):
     """Response model for adding memories."""
 
     uid: Annotated[
-        str,
+        UUID,
         Field(
             ...,
             description=SpecDoc.MEMORY_UID,
@@ -476,6 +530,22 @@ class SearchMemoriesSpec(_WithOrgAndProj):
             default=10,
             description=SpecDoc.TOP_K,
             examples=Examples.TOP_K,
+            # Rejected at the schema, where a client's number belongs.
+            #
+            # Without a bound, 0 and -1 passed validation and reached
+            # retrieval, which cannot use them: the Qdrant path answered 500
+            # with a bare "Internal Server Error" body, so nothing caught it
+            # and nothing logged it through the API's handler.
+            #
+            # A bound rather than a guard, because the two guards that already
+            # exist disagree about what a non-positive limit means --
+            # agent_api treats <= 0 as "no limit" and returns everything,
+            # sqlite_vector_store treats it as "no results" and returns
+            # nothing. Picking either would make one of them wrong; refusing
+            # the input makes neither reachable. top_k is documented as "the
+            # maximum number of memories to return", and -1 has no reading at
+            # all under that.
+            ge=1,
         ),
     ]
     query: Annotated[
@@ -539,7 +609,7 @@ class DeleteMemoriesSpec(_WithOrgAndProj):
     """Specification model for deleting memories."""
 
     episodic_memory_uids: Annotated[
-        list[EpisodeIdT],
+        list[UUID],
         Field(
             default=[],
             description=SpecDoc.EPISODIC_IDS,
@@ -605,15 +675,15 @@ class DeleteEpisodicMemorySpec(_WithOrgAndProj):
     """Specification model for deleting episodic memories."""
 
     episodic_id: Annotated[
-        SafeId,
+        UUID | None,
         Field(
-            default="",
+            default=None,
             description=SpecDoc.EPISODIC_ID,
             examples=Examples.EPISODIC_ID,
         ),
     ]
     episodic_ids: Annotated[
-        list[SafeId],
+        list[UUID],
         Field(
             default=[],
             description=SpecDoc.EPISODIC_IDS,
@@ -621,12 +691,11 @@ class DeleteEpisodicMemorySpec(_WithOrgAndProj):
         ),
     ]
 
-    def get_ids(self) -> list[str]:
+    def get_ids(self) -> list[UUID]:
         """Get a list of episodic IDs to delete."""
         id_set = set(self.episodic_ids)
-        if len(self.episodic_id) > 0:
+        if self.episodic_id is not None:
             id_set.add(self.episodic_id)
-        id_set = {i.strip() for i in id_set if i and i.strip()}
         return sorted(id_set)
 
     @model_validator(mode="after")
@@ -722,7 +791,7 @@ class AddFeatureSpec(_WithOrgAndProj):
         ),
     ]
     citations: Annotated[
-        list[EpisodeIdT] | None,
+        list[UUID] | None,
         Field(
             default=None,
             description=SpecDoc.FEATURE_CITATIONS,
@@ -1639,3 +1708,114 @@ class Version(BaseModel):
                 f"client: {self.client_version}",
             ]
         )
+
+
+class StoreKind(Enum):
+    """The kind of database a store check reached."""
+
+    SQL = "sql"
+    NEO4J = "neo4j"
+    NEBULA = "nebula"
+    QDRANT = "qdrant"
+    MILVUS = "milvus"
+    SQLITE_VECTOR_STORE = "sqlite_vector_store"
+
+
+class StoreStatus(Enum):
+    """The outcome of checking one store."""
+
+    OK = "ok"
+    UNREACHABLE = "unreachable"
+    TIMEOUT = "timeout"
+
+
+class StoreHealth(BaseModel):
+    """The outcome of checking one configured store."""
+
+    name: Annotated[
+        str,
+        Field(
+            ...,
+            description=SpecDoc.STORE_NAME,
+        ),
+    ]
+    kind: Annotated[
+        StoreKind,
+        Field(
+            ...,
+            description=SpecDoc.STORE_KIND,
+        ),
+    ]
+    status: Annotated[
+        StoreStatus,
+        Field(
+            ...,
+            description=SpecDoc.STORE_STATUS,
+        ),
+    ]
+    required: Annotated[
+        bool,
+        Field(
+            ...,
+            description=SpecDoc.STORE_REQUIRED,
+        ),
+    ]
+
+
+class HealthResponse(BaseModel):
+    """Response model for the readiness check."""
+
+    status: Annotated[
+        Literal["healthy", "degraded", "unhealthy"],
+        Field(
+            ...,
+            description=SpecDoc.HEALTH_STATUS,
+        ),
+    ]
+    service: Annotated[
+        str,
+        Field(
+            ...,
+            description=SpecDoc.SERVICE_NAME,
+        ),
+    ]
+    version: Annotated[
+        str,
+        Field(
+            ...,
+            description=SpecDoc.SERVER_VERSION,
+        ),
+    ]
+    stores: Annotated[
+        list[StoreHealth],
+        Field(
+            ...,
+            description=SpecDoc.HEALTH_STORES,
+        ),
+    ]
+
+
+class LivenessResponse(BaseModel):
+    """Response model for the liveness check."""
+
+    status: Annotated[
+        Literal["alive"],
+        Field(
+            ...,
+            description=SpecDoc.LIVENESS_STATUS,
+        ),
+    ]
+    service: Annotated[
+        str,
+        Field(
+            ...,
+            description=SpecDoc.SERVICE_NAME,
+        ),
+    ]
+    version: Annotated[
+        str,
+        Field(
+            ...,
+            description=SpecDoc.SERVER_VERSION,
+        ),
+    ]

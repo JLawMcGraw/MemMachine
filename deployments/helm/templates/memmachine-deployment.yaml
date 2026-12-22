@@ -1,11 +1,13 @@
 # memmachine-deployment.yaml
 # Deploys the MemMachine application server (1 replica).
-# Uses two init containers to block startup until both PostgreSQL (5432)
-# and Neo4j (7687) are accepting connections. The main container mounts:
+# Init containers block startup until PostgreSQL and the long-term memory
+# store accept connections, then run `memmachine-server prepare`. The main
+# container mounts:
 #   - memmachine-config ConfigMap → /app/configuration.yml  (app config)
 #   - memmachine-env-config ConfigMap → /app/.env           (env vars)
 #   - memmachine-pvc PVC → /app/data                        (persistent logs/data)
-# OPENAI_API_KEY is injected from the memmachine-secrets Secret.
+# OPENAI_API_KEY is injected from the memmachine-secrets Secret, and
+# QDRANT_API_KEY from qdrant-secret (or qdrant.existingSecret) when set.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +15,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   replicas: 1
+  # The prepare init container runs while no server does: Recreate stops
+  # the old pod before the new one starts.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: memmachine
@@ -26,9 +32,28 @@ spec:
           image: busybox:1.36
           command: ['sh', '-c', 'until nc -zv {{ .Values.postgres.host }} {{ .Values.postgres.port }}; do echo waiting for postgres; sleep 2; done']
 
+{{- if (eq (include "memmachine.ltmBackend" .) "declarative") }}
         - name: wait-for-neo4j
           image: busybox:1.36
           command: ['sh', '-c', 'until nc -zv {{ .Values.neo4j.host }} {{ .Values.neo4j.port }}; do echo waiting for neo4j; sleep 2; done']
+{{- end }}
+
+{{- if (eq (include "memmachine.ltmBackend" .) "event") }}
+        - name: wait-for-qdrant
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -zv {{ .Values.qdrant.host }} {{ .Values.qdrant.port }}; do echo waiting for qdrant; sleep 2; done']
+{{- end }}
+
+        # Creates or updates every configured store's schema before the
+        # server starts.
+        - name: prepare
+          image: {{ .Values.memmachine.image }}:{{ .Values.memmachine.tag }}
+          imagePullPolicy: {{ .Values.memmachine.pullPolicy }}
+          command: ["memmachine-server", "prepare"]
+          env:
+            {{- include "memmachine.appEnv" . | nindent 12 }}
+          volumeMounts:
+            {{- include "memmachine.appVolumeMounts" . | nindent 12 }}
 
       containers:
         - name: memmachine
@@ -40,7 +65,7 @@ spec:
             {{- toYaml .Values.memmachine.resources | nindent 12 }}
           livenessProbe:
             httpGet:
-              path: /api/v2/health
+              path: /api/v2/live
               port: 8080
             initialDelaySeconds: 60
             periodSeconds: 30
@@ -48,46 +73,16 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /api/v2/health
+              path: /api/v2/ready
               port: 8080
             initialDelaySeconds: 60
             periodSeconds: 30
             timeoutSeconds: 10
             failureThreshold: 3
           env:
-            - name: OPENAI_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: memmachine-secrets
-                  key: OPENAI_API_KEY
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_PASSWORD
-            - name: NEO4J_USER
-              valueFrom:
-                secretKeyRef:
-                  name: neo4j-secret
-                  key: NEO4J_USER
-            - name: NEO4J_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: neo4j-secret
-                  key: NEO4J_PASSWORD
-            - name: LOG_FILE
-              value: "/app/data/memmachine.log"
-            - name: MEMORY_CONFIG
-              value: {{ .Values.memmachine.config.memoryConfigPath }}
+            {{- include "memmachine.appEnv" . | nindent 12 }}
           volumeMounts:
-            - name: config-volume
-              mountPath: /app/configuration.yml
-              subPath: configuration.yml
-            - name: env-volume
-              mountPath: /app/.env
-              subPath: .env
-            - name: data-volume
-              mountPath: /app/data
+            {{- include "memmachine.appVolumeMounts" . | nindent 12 }}
       volumes:
         - name: config-volume
           configMap:

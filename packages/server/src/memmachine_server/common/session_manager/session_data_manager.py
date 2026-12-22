@@ -1,6 +1,7 @@
 """Session data manager abstraction."""
 
 from abc import ABC, abstractmethod
+from enum import StrEnum
 
 from pydantic import BaseModel, JsonValue
 
@@ -17,8 +18,13 @@ class SessionDataManager(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def create_tables(self) -> None:
-        """Create the necessary tables in the database."""
+    async def prepare(self) -> None:
+        """
+        Create the manager's durable resources, starting from none.
+
+        The caller runs it before the manager serves, while no other process
+        uses the manager. Run again on what it created, it changes nothing.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -27,7 +33,7 @@ class SessionDataManager(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def create_new_session(
+    async def create_or_validate_session(
         self,
         session_key: str,
         configuration: dict[str, JsonValue],
@@ -35,13 +41,36 @@ class SessionDataManager(ABC):
         description: str,
         metadata: dict[str, JsonValue],
     ) -> None:
-        """Create a new session entry in the database."""
+        """Create a session, or accept an existing one with matching data."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def update_session_status(
+        self,
+        session_key: str,
+        status: str,
+    ) -> None:
+        """Update the status of a session."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_sessions_by_status(
+        self,
+        status: str,
+    ) -> list[str]:
+        """Get a list of session keys by status."""
         raise NotImplementedError
 
     @abstractmethod
     async def delete_session(self, session_key: str) -> None:
         """Delete a session entry from the database."""
         raise NotImplementedError
+
+    class SessionStatus(StrEnum):
+        """Enum for session status."""
+
+        Active = "active"
+        Deleted = "delete"
 
     class SessionInfo(BaseModel):
         """Metadata describing a stored session."""
@@ -50,11 +79,13 @@ class SessionDataManager(ABC):
         description: str
         user_metadata: dict[str, JsonValue]
         episode_memory_conf: EpisodicMemoryConf
+        status: str
 
     @abstractmethod
     async def get_session_info(
         self,
         session_key: str,
+        status: SessionStatus | None = None,
     ) -> SessionInfo | None:
         """Get configuration, description, metadata, and params for a session."""
         raise NotImplementedError
@@ -63,6 +94,7 @@ class SessionDataManager(ABC):
     async def get_sessions(
         self,
         filters: dict[str, PropertyValue | None] | None = None,
+        status: SessionStatus | None = None,
     ) -> list[str]:
         """Return a list of all session keys (optionally filtered)."""
         raise NotImplementedError

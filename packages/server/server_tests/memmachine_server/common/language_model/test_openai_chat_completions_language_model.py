@@ -70,7 +70,7 @@ def mock_metrics_factory():
         def get_summary(self, name, description, label_names=...):
             return self.summaries
 
-        def get_gauge(self, name, description, label_names=...):
+        def get_gauge(self, name, description, label_names=..., *, additive=False):
             return self.gauge
 
         def get_histogram(self, name, description, label_names=...):
@@ -168,8 +168,8 @@ def test_init_missing_client():
     """Test initialization fails if client is missing."""
     with pytest.raises(ValidationError):
         OpenAIChatCompletionsLanguageModel(
-            OpenAIChatCompletionsLanguageModelParams(
-                model="test-model",
+            OpenAIChatCompletionsLanguageModelParams.model_validate(
+                {"model": "test-model"},
             ),
         )
 
@@ -178,10 +178,8 @@ def test_init_missing_model():
     """Test initialization fails if model is missing."""
     with pytest.raises(ValidationError):
         OpenAIChatCompletionsLanguageModel(
-            OpenAIChatCompletionsLanguageModelParams(
-                client=openai.AsyncOpenAI(
-                    api_key="test_api_key",
-                ),
+            OpenAIChatCompletionsLanguageModelParams.model_validate(
+                {"client": openai.AsyncOpenAI(api_key="test_api_key")},
             ),
         )
 
@@ -816,6 +814,25 @@ async def test_generate_response_runtime_exception_mapping(
 
     lm = OpenAIChatCompletionsLanguageModel(minimal_config)
     with pytest.raises(ExternalServiceAPIError):
+        await lm.generate_response()
+
+
+@pytest.mark.asyncio
+async def test_generate_response_preserves_original_error_message(
+    mock_async_openai,
+    minimal_config,
+):
+    # Regression for #1309: the wrapped ExternalServiceAPIError must carry the
+    # original LLM error text so _is_exceed_context_window_error can key off it.
+    mock_client = mock_async_openai.return_value
+    mock_client.chat.completions.create.side_effect = openai.BadRequestError(
+        "This model's maximum context length is 202752 tokens...",
+        response=MagicMock(),
+        body=None,
+    )
+
+    lm = OpenAIChatCompletionsLanguageModel(minimal_config)
+    with pytest.raises(ExternalServiceAPIError, match="context length"):
         await lm.generate_response()
 
 

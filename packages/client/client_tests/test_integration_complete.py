@@ -37,7 +37,10 @@ def check_server_available():
     """Check if MemMachine server is available."""
     base_url = os.environ.get("MEMORY_BACKEND_URL", "http://localhost:8080")
     try:
-        response = requests.get(f"{base_url}/api/v2/health", timeout=5)
+        # Above the 5 seconds the readiness check gives a store to answer: the
+        # answer can take that long when a store hangs, so a shorter timeout
+        # would end this request before the server answers.
+        response = requests.get(f"{base_url}/api/v2/ready", timeout=15)
     except Exception:
         return False
     else:
@@ -45,6 +48,7 @@ def check_server_available():
 
 
 TEST_BASE_URL = os.environ.get("MEMORY_BACKEND_URL", "http://localhost:8080")
+CLIENT_TIMEOUT_SECONDS = 180
 
 
 @pytest.mark.integration
@@ -58,7 +62,7 @@ class TestMemMachineIntegration:
     @pytest.fixture
     def client(self):
         """Create a MemMachine client instance."""
-        return MemMachineClient(base_url=TEST_BASE_URL, timeout=60)
+        return MemMachineClient(base_url=TEST_BASE_URL, timeout=CLIENT_TIMEOUT_SECONDS)
 
     @pytest.fixture
     def unique_test_ids(self):
@@ -352,7 +356,7 @@ class TestMemMachineIntegration:
         try:
             results = memory.search(
                 "What do I like to drink?",
-                filter_dict={"time": "morning"},
+                filter_dict={"m.time": "morning"},
                 limit=10,
             )
             assert isinstance(results, SearchResult)
@@ -487,7 +491,7 @@ class TestMemMachineIntegration:
         )
 
         # Search with custom filters only - built-in filters are automatically merged
-        custom_filters = {"category": "profession"}
+        custom_filters = {"m.category": "profession"}
         try:
             results = memory.search(
                 "What is my profession?",
@@ -768,20 +772,20 @@ class TestMemMachineIntegration:
         assert exc_info.value.response.status_code == 404
 
     def test_create_duplicate_project(self, client, unique_test_ids):
-        """Test creating a project that already exists."""
-        # Create project first
-        client.create_project(
+        """Creating the same project twice returns the existing project."""
+        first_project = client.create_project(
             org_id=unique_test_ids["org_id"],
             project_id=unique_test_ids["project_id"],
         )
 
-        # Try to create again - should raise error
-        with pytest.raises(requests.HTTPError) as exc_info:
-            client.create_project(
-                org_id=unique_test_ids["org_id"],
-                project_id=unique_test_ids["project_id"],
-            )
-        assert exc_info.value.response.status_code == 409
+        duplicate_project = client.create_project(
+            org_id=unique_test_ids["org_id"],
+            project_id=unique_test_ids["project_id"],
+        )
+
+        assert duplicate_project.org_id == first_project.org_id
+        assert duplicate_project.project_id == first_project.project_id
+        assert duplicate_project.config == first_project.config
 
     def test_invalid_org_id_format(self, client):
         """Test creating project with invalid org_id format."""
@@ -804,9 +808,8 @@ class TestMemMachineIntegration:
         assert "project_id" in str(exc_info.value)
 
     def test_delete_nonexistent_episodic_memory(self, memory):
-        """Test deleting a non-existent episodic memory."""
-        with pytest.raises(requests.HTTPError):
-            memory.delete_episodic("nonexistent_episodic_id")
+        """Deleting a missing episodic memory is idempotent."""
+        assert memory.delete_episodic(str(uuid4()))
 
     @pytest.mark.skip(reason="TODO: failing, need investigation")
     def test_delete_nonexistent_semantic_memory(self, memory):
@@ -911,6 +914,7 @@ class TestMemMachineIntegration:
 
     def test_large_memory_content(self, memory):
         """Test adding memory with large content."""
+        memory.configure_episodic_memory(short_term_memory_enabled=False)
         large_content = "A" * 10000  # 10KB of content
         result = memory.add(large_content, role="user")
         assert isinstance(result, list)
@@ -1585,8 +1589,11 @@ class TestMemMachineToolsIntegration:
     @pytest.fixture
     def tools(self, unique_test_ids):
         """Create a MemMachineTools instance."""
+        client = MemMachineClient(
+            base_url=TEST_BASE_URL, timeout=CLIENT_TIMEOUT_SECONDS
+        )
         t = MemMachineTools(
-            base_url=TEST_BASE_URL,
+            client=client,
             org_id=unique_test_ids["org_id"],
             project_id=unique_test_ids["project_id"],
             user_id=unique_test_ids["user_id"],
@@ -1644,7 +1651,7 @@ class TestConfigIntegration:
     @pytest.fixture
     def client(self):
         """Create a MemMachine client instance."""
-        return MemMachineClient(base_url=TEST_BASE_URL, timeout=60)
+        return MemMachineClient(base_url=TEST_BASE_URL, timeout=CLIENT_TIMEOUT_SECONDS)
 
     @pytest.fixture
     def config(self, client):

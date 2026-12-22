@@ -42,7 +42,7 @@ class OpenAIChatCompletionsLanguageModelParams(BaseModel):
             AsyncOpenAI client to use for making API calls.
         model (str):
             Name of the OpenAI model to use
-            (e.g. 'gpt-5-nano').
+            (e.g. 'gpt-6-luna').
         max_retry_interval_seconds (int):
             Maximal retry interval in seconds when retrying API calls
             (default: 120).
@@ -58,7 +58,7 @@ class OpenAIChatCompletionsLanguageModelParams(BaseModel):
     )
     model: str = Field(
         ...,
-        description="Name of the OpenAI model to use (e.g. 'gpt-5-nano')",
+        description="Name of the OpenAI model to use (e.g. 'gpt-6-luna')",
     )
     max_retry_interval_seconds: int = Field(
         120,
@@ -269,7 +269,7 @@ class OpenAIChatCompletionsLanguageModel(LanguageModel):
                     f"[call uuid: {generate_response_call_uuid}] "
                     "Giving up generating response "
                     f"after failed attempt {attempt} "
-                    f"due to non-retryable {type(e).__name__}"
+                    f"due to non-retryable {type(e).__name__}: {e}"
                 )
                 logger.exception(error_message)
                 raise ExternalServiceAPIError(error_message) from e

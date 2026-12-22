@@ -4,18 +4,22 @@ import shutil
 import subprocess
 from importlib.util import find_spec
 from unittest.mock import create_autospec
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from neo4j import AsyncGraphDatabase
 from neo4j.exceptions import ServiceUnavailable
-from sqlalchemy import StaticPool
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from testcontainers.community.milvus import MilvusContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 from testcontainers.core.waiting_utils import wait_container_is_ready
 from testcontainers.neo4j import Neo4jContainer
 from testcontainers.postgres import PostgresContainer
+from testcontainers.qdrant import QdrantContainer
 
+from memmachine_server.common.configuration.database_conf import QdrantConf
 from memmachine_server.common.embedder.openai_embedder import (
     OpenAIEmbedder,
     OpenAIEmbedderParams,
@@ -25,7 +29,6 @@ from memmachine_server.common.episode_store import (
     EpisodeStorage,
 )
 from memmachine_server.common.episode_store.episode_sqlalchemy_store import (
-    BaseEpisodeStore,
     SqlAlchemyEpisodeStore,
 )
 from memmachine_server.common.language_model import LanguageModel
@@ -41,15 +44,16 @@ from memmachine_server.common.language_model.openai_responses_language_model imp
     OpenAIResponsesLanguageModel,
     OpenAIResponsesLanguageModelParams,
 )
+from memmachine_server.common.sql import (
+    enable_sqlite_explicit_begin,
+    enable_sqlite_foreign_keys,
+)
 from memmachine_server.semantic_memory.config_store.config_store_sqlalchemy import (
     BaseSemanticConfigStore,
     SemanticConfigStorageSqlAlchemy,
 )
 from memmachine_server.semantic_memory.storage.neo4j_semantic_storage import (
     Neo4jSemanticStorage,
-)
-from memmachine_server.semantic_memory.storage.sqlalchemy_pgvector_semantic import (
-    SqlAlchemyPgVectorSemanticStorage,
 )
 from server_tests.memmachine_server.common.reranker.fake_embedder import FakeEmbedder
 from server_tests.memmachine_server.semantic_memory.storage.in_memory_semantic_storage import (
@@ -94,15 +98,17 @@ def mock_llm_embedder():
     return FakeEmbedder()
 
 
+# Tests that call paid APIs read MEMMACHINE_TEST_* variables only, so keys set
+# for other uses never incur spend.
 @pytest.fixture(scope="session")
 def openai_integration_config():
-    open_api_key = os.environ.get("OPENAI_API_KEY")
+    open_api_key = os.environ.get("MEMMACHINE_TEST_OPENAI_API_KEY")
     if not open_api_key:
-        pytest.skip("OPENAI_API_KEY environment variable not set")
+        pytest.skip("MEMMACHINE_TEST_OPENAI_API_KEY environment variable not set")
 
     return {
         "api_key": open_api_key,
-        "llm_model": "gpt-4o-mini",
+        "llm_model": "gpt-6-luna",
         "embedding_model": "text-embedding-3-small",
     }
 
@@ -174,12 +180,15 @@ def openai_chat_completions_llm_model(
 
 @pytest.fixture(scope="session")
 def bedrock_integration_config():
-    aws_access_key_id = os.environ.get("AWS_ACCESS_KEY_ID")
-    aws_secret_access_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
-    aws_session_token = os.environ.get("AWS_SESSION_TOKEN")
-    aws_region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    aws_access_key_id = os.environ.get("MEMMACHINE_TEST_AWS_ACCESS_KEY_ID")
+    aws_secret_access_key = os.environ.get("MEMMACHINE_TEST_AWS_SECRET_ACCESS_KEY")
+    aws_session_token = os.environ.get("MEMMACHINE_TEST_AWS_SESSION_TOKEN")
+    aws_region = os.environ.get("MEMMACHINE_TEST_AWS_REGION")
     if not aws_access_key_id or not aws_secret_access_key or not aws_region:
-        pytest.skip("AWS credentials not set")
+        pytest.skip(
+            "MEMMACHINE_TEST_AWS_ACCESS_KEY_ID, MEMMACHINE_TEST_AWS_SECRET_ACCESS_KEY,"
+            " or MEMMACHINE_TEST_AWS_REGION environment variable not set"
+        )
 
     return {
         "aws_access_key_id": aws_access_key_id,
@@ -191,9 +200,9 @@ def bedrock_integration_config():
 
 @pytest.fixture(scope="session")
 def cohere_integration_config():
-    cohere_api_key = os.environ.get("COHERE_API_KEY")
+    cohere_api_key = os.environ.get("MEMMACHINE_TEST_COHERE_API_KEY")
     if not cohere_api_key:
-        pytest.skip("COHERE_API_KEY environment variable not set")
+        pytest.skip("MEMMACHINE_TEST_COHERE_API_KEY environment variable not set")
 
     return {
         "api_key": cohere_api_key,
@@ -202,9 +211,9 @@ def cohere_integration_config():
 
 @pytest.fixture(scope="session")
 def cohere_client(cohere_integration_config):
-    from cohere import ClientV2
+    from cohere import AsyncClientV2
 
-    return ClientV2(api_key=cohere_integration_config["api_key"])
+    return AsyncClientV2(api_key=cohere_integration_config["api_key"])
 
 
 @pytest.fixture(scope="session")
@@ -278,7 +287,9 @@ def real_llm_model(request):
 def pg_container():
     if not is_docker_available():
         pytest.skip("Docker is not available")
-    with PostgresContainer("pgvector/pgvector:pg16") as container:
+    pytest.importorskip("asyncpg", reason="needs the postgres extra")
+    pytest.importorskip("pgvector", reason="needs the postgres extra")
+    with PostgresContainer("pgvector/pgvector:pg18") as container:
         yield container
 
 
@@ -301,27 +312,39 @@ async def pg_server(pg_container):
 
 @pytest_asyncio.fixture
 async def sqlalchemy_pg_engine(pg_server):
-    engine = create_async_engine(
-        URL.create(
-            "postgresql+asyncpg",
-            username=pg_server["user"],
-            password=pg_server["password"],
-            host=pg_server["host"],
-            port=pg_server["port"],
-            database=pg_server["database"],
-        ),
+    admin_url = URL.create(
+        "postgresql+asyncpg",
+        username=pg_server["user"],
+        password=pg_server["password"],
+        host=pg_server["host"],
+        port=pg_server["port"],
+        database=pg_server["database"],
     )
+    database_name = f"memmachine_test_{uuid4().hex}"
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
 
-    yield engine
-    await engine.dispose()
+        engine = create_async_engine(admin_url.set(database=database_name))
+        try:
+            yield engine
+        finally:
+            await engine.dispose()
+            async with admin_engine.connect() as conn:
+                await conn.exec_driver_sql(
+                    f'DROP DATABASE "{database_name}" WITH (FORCE)'
+                )
+    finally:
+        await admin_engine.dispose()
 
 
 @pytest_asyncio.fixture
-async def sqlalchemy_sqlite_engine():
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-    )
+async def sqlalchemy_sqlite_engine(tmp_path):
+    db_path = tmp_path / "test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    enable_sqlite_foreign_keys(engine)
+    enable_sqlite_explicit_begin(engine)
 
     yield engine
     await engine.dispose()
@@ -339,7 +362,13 @@ def sqlalchemy_engine(request):
 
 @pytest_asyncio.fixture
 async def pgvector_semantic_storage(sqlalchemy_pg_engine):
+    # Imported here: it needs pgvector, from the postgres extra.
+    from memmachine_server.semantic_memory.storage.sqlalchemy_pgvector_semantic import (
+        SqlAlchemyPgVectorSemanticStorage,
+    )
+
     storage = SqlAlchemyPgVectorSemanticStorage(sqlalchemy_pg_engine)
+    await storage.prepare()
     await storage.startup()
     yield storage
     await storage.delete_all()
@@ -349,6 +378,7 @@ async def pgvector_semantic_storage(sqlalchemy_pg_engine):
 @pytest_asyncio.fixture
 async def in_memory_semantic_storage():
     store = InMemorySemanticStorage()
+    await store.prepare()
     await store.startup()
     yield store
     await store.cleanup()
@@ -392,11 +422,72 @@ async def neo4j_driver(neo4j_container):
 @pytest_asyncio.fixture
 async def neo4j_semantic_storage(neo4j_driver):
     storage = Neo4jSemanticStorage(neo4j_driver)
+    await storage.prepare()
     await storage.startup()
     await storage.delete_all()
     yield storage
     await storage.delete_all()
     await storage.cleanup()
+
+
+@pytest.fixture(scope="session")
+def qdrant_container():
+    if not is_docker_available():
+        pytest.skip("Docker is not available")
+    # New collections default to strict mode as on Qdrant Cloud, where a
+    # collection that leaves it on refuses a filter on a key without a payload
+    # index.
+    container = QdrantContainer(
+        image="qdrant/qdrant:v1.19.1",
+        env={
+            "QDRANT__STORAGE__COLLECTION__STRICT_MODE__ENABLED": "true",
+            "QDRANT__STORAGE__COLLECTION__STRICT_MODE__UNINDEXED_FILTERING_RETRIEVE": "false",
+            "QDRANT__STORAGE__COLLECTION__STRICT_MODE__UNINDEXED_FILTERING_UPDATE": "false",
+            "QDRANT__STORAGE__COLLECTION__STRICT_MODE__MAX_PAYLOAD_INDEX_COUNT": "100",
+        },
+    )
+    with container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def new_qdrant_client(qdrant_container):
+    """Build a Qdrant client that times out as a configured store's does."""
+    timeout = QdrantConf.model_fields["request_timeout_seconds"].default
+
+    def build(**kwargs):
+        return qdrant_container.get_async_client(timeout=timeout, **kwargs)
+
+    return build
+
+
+@pytest_asyncio.fixture(scope="session")
+async def qdrant_client(new_qdrant_client):
+    client = new_qdrant_client()
+    yield client
+    await client.close()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def qdrant_grpc_client(new_qdrant_client):
+    client = new_qdrant_client(prefer_grpc=True)
+    yield client
+    await client.close()
+
+
+@pytest.fixture(scope="session")
+def milvus_container():
+    if not is_docker_available():
+        pytest.skip("Docker is not available")
+    # Milvus refuses embedded etcd unless the deploy mode says standalone, and
+    # logs no banner the module's default wait can find; its health endpoint
+    # says when it is ready.
+    container = MilvusContainer(image="milvusdb/milvus:v2.6.24").with_env(
+        "DEPLOY_MODE", "STANDALONE"
+    )
+    container.waiting_for(HttpWaitStrategy(container.healthcheck_port, "/healthz"))
+    with container:
+        yield container
 
 
 @pytest.fixture(
@@ -413,10 +504,8 @@ def semantic_storage(request):
 @pytest_asyncio.fixture
 async def semantic_config_storage(sqlalchemy_engine: AsyncEngine):
     engine = sqlalchemy_engine
-    async with engine.begin() as conn:
-        await conn.run_sync(BaseSemanticConfigStore.metadata.create_all)
-
     storage = SemanticConfigStorageSqlAlchemy(engine)
+    await storage.prepare()
     await storage.startup()
 
     yield storage
@@ -428,10 +517,9 @@ async def semantic_config_storage(sqlalchemy_engine: AsyncEngine):
 @pytest_asyncio.fixture
 async def sql_db_episode_storage(sqlalchemy_engine: AsyncEngine):
     engine = sqlalchemy_engine
-    async with engine.begin() as conn:
-        await conn.run_sync(BaseEpisodeStore.metadata.create_all)
-
     storage = SqlAlchemyEpisodeStore(engine)
+    await storage.prepare()
+    await storage.startup()
     try:
         await storage.delete_episode_messages()
         yield storage

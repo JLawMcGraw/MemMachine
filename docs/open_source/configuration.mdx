@@ -49,14 +49,14 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     ```yaml
     episode_store:
       database: profile_storage
-      with_count_cache: true
+      with_count_cache: false
     ```
   </Tab>
   <Tab title="With Comment">
     ```yaml
     episode_store:
       database: profile_storage # ID of the database from 'resources.databases'
-      with_count_cache: true # Enable in-memory episode count caching
+      with_count_cache: false # Set true only when one server process uses this store
     ```
   </Tab>
   </Tabs>
@@ -65,7 +65,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     | Parameter | Description                                                                 | Default    |
     |-----------|-----------------------------------------------------------------------------|------------|
     | `database`| The ID of a database defined in `resources.databases` for episode storage.  | *Required* |
-    | `with_count_cache` | Whether to maintain an in-memory cache for session message counts. | `true` |
+    | `with_count_cache` | Cache session message counts in memory. Enable only when a single server process uses the episode store; writes from other processes do not invalidate the cache. | `false` |
   </Accordion>
   <Accordion title="Episodic Memory">
     Configuration for the episodic memory service, which handles event-based memories.
@@ -76,11 +76,13 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         session_key: user-session-id
         metrics_factory_id: prometheus
         long_term_memory:
+          backend: event
           session_id: user-session-id
-          vector_graph_store: my-neo4j-store
+          vector_store: my-vector-store
+          segment_store: profile_storage
+          partition_registry: profile_storage
           embedder: my-openai-embedder
           reranker: my-rrf-reranker
-          message_sentence_chunking: false
         short_term_memory:
           session_key: user-session-id
           llm_model: my-summarization-llm
@@ -98,11 +100,14 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         session_key: user-session-id # Unique session identifier
         metrics_factory_id: prometheus # Metrics exporter ID
         long_term_memory: # Configuration for long-term memory
+          backend: event # Use VectorStore + SegmentStore. Use declarative for VectorGraphStore.
           session_id: user-session-id # Reuses parent session_key
-          vector_graph_store: my-neo4j-store # ID of the VectorGraphStore from 'resources.databases'
+          vector_store: my-vector-store # ID of the VectorStore from 'resources.databases'
+          segment_store: profile_storage # ID of the SQL database used by SegmentStore
+          partition_registry: profile_storage # ID of the SQL database holding event memory's partition registry
+          tombstone_retention_seconds: 86400 # Seconds a deleted partition's records wait before their purge
           embedder: my-openai-embedder # ID of the Embedder from 'resources.embedders'
           reranker: my-rrf-reranker # ID of the Reranker from 'resources.rerankers'
-          message_sentence_chunking: false # chunk episodes by sentence before embedding
         short_term_memory: # Configuration for short-term memory
           session_key: user-session-id # Reuses parent session_key
           llm_model: my-summarization-llm # ID of the Language Model from 'resources.language_models'
@@ -124,16 +129,27 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     | `long_term_memory_enabled`      | Whether long-term episodic memory is enabled.                              | `true`       |
     | `short_term_memory_enabled`     | Whether short-term episodic memory is enabled.                             | `true`       |
     | `enabled`                       | Whether episodic memory as a whole is enabled.                             | `true`       |
-    | `long_term_memory.vector_graph_store` | The ID of a database defined in `resources.databases` for long-term storage. | *Required* |
+    | `long_term_memory.backend`      | Long-term memory backend. Use `event` for VectorStore + SegmentStore, or `declarative` for VectorGraphStore. | `declarative` when omitted |
+    | `long_term_memory.vector_store` | Event backend only: ID of a VectorStore defined in `resources.databases`. | *Required for event backend* |
+    | `long_term_memory.segment_store` | Event backend only: ID of a SQL database defined in `resources.databases`. | *Required for event backend* |
+    | `long_term_memory.partition_registry` | Event backend only: ID of a SQL database defined in `resources.databases` that holds the registry of event memory's partitions, shared by every server process (see [Vector stores](/open_source/databases#vector-stores)). | *Required for event backend* |
+    | `long_term_memory.tombstone_retention_seconds` | Event backend only: seconds a deleted partition's records are kept before their purge starts, so every write in flight at the deletion has landed and is reclaimed. On a Qdrant or Milvus vector store, at least 10 × its `request_timeout_seconds` + 300. | `86400` |
+    | `long_term_memory.vector_graph_store` | Declarative backend only: ID of a VectorGraphStore defined in `resources.databases`. | *Required for declarative backend* |
     | `long_term_memory.embedder`     | The ID of an embedder defined in `resources.embedders` for creating embeddings. | *Required* |
-    | `long_term_memory.reranker`     | The ID of a reranker defined in `resources.rerankers` for search result re-ranking. | *Required* |
+    | `long_term_memory.reranker`     | The ID of a reranker defined in `resources.rerankers` for search result re-ranking. Event backend can omit it to use embedding scores directly. | Depends on backend |
     | `long_term_memory.session_id`   | The same `session_key` used for long-term memory operations.               | *Inherited from `session_key`* |
-    | `long_term_memory.message_sentence_chunking` | If true, chunk messages into sentences before embedding. | `false` |
     | `short_term_memory.session_key` | Session key for short-term memory summarization.                           | *Inherited from `session_key`* |
     | `short_term_memory.llm_model`   | The ID of a language model defined in `resources.language_models` for summarization. | *Required* |
     | `short_term_memory.summary_prompt_system` | System prompt ID for short-term summarization. | *Required* |
     | `short_term_memory.summary_prompt_user` | User prompt ID for short-term summarization. | *Required* |
     | `short_term_memory.message_capacity` | The maximum character capacity for short-term memory.                     | `64000`      |
+
+    The event backend serves every session with the vector store, segment
+    store, and embedder configured here, and a project cannot choose others.
+    Changing them does not move existing data: point them only at stores
+    that hold it, and rebuild the event memory's vectors before changing the
+    embedder. A deployment that configures no event memory can neither open
+    nor delete event sessions.
   </Accordion>
 
   <Accordion title="Retrieval Agent">
@@ -177,6 +193,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         with_config_cache: true
         ingestion_trigger_messages: 5
         ingestion_trigger_age: 00:05:00
+        missing_episode_grace_period_sec: 30
       ```
       </Tab>
       <Tab title="With Comments">
@@ -190,6 +207,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         with_config_cache: true # Whether to use in-memory semantic config caching
         ingestion_trigger_messages: 5 # Number of un-ingested messages before ingestion runs
         ingestion_trigger_age: 00:05:00 # Time (HH:MM:SS) before ingestion runs when messages are pending
+        missing_episode_grace_period_sec: 30 # Seconds to retry a missing episode before dropping its semantic history
       ```
       </Tab>
     </Tabs>
@@ -197,14 +215,18 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     **Parameters:**
     | Parameter           | Description                                                                 | Default    |
     |---------------------|-----------------------------------------------------------------------------|------------|
-    | `enabled`           | Whether semantic memory is enabled. Auto-disabled when required fields are missing. | `true` |
-    | `llm_model`         | The ID of a language model defined in `resources.language_models` for semantic processing. | *Required* |
-    | `embedding_model`   | The ID of an embedder defined in `resources.embedders` for creating embeddings. | *Required* |
-    | `database`          | The ID of a database defined in `resources.databases` for semantic storage. | *Required* |
-    | `config_database`   | The ID of a database used for semantic configuration metadata. | *Required* |
+    | `enabled`           | Whether semantic memory is enabled. Auto-disabled when required fields are missing. Omit the whole `semantic_memory` section, or set only `enabled: false`, to turn semantic memory off. Deleting a project or its episodes still removes its stored semantic data while `database` (or `feature_store` and `vector_collection`) remains set: deletion builds that storage as an enabled server does, running its migrations, and on the `vector_store` backend needs `vector_dimensions` or an `embedding_model` it can reach. | `true` |
+    | `llm_model`         | The ID of a language model defined in `resources.language_models` for semantic processing. Required when semantic memory is enabled. | `null` |
+    | `embedding_model`   | The ID of an embedder defined in `resources.embedders` for creating embeddings. Required when semantic memory is enabled. | `null` |
+    | `database`          | The ID of a database defined in `resources.databases` for semantic storage. Required when semantic memory is enabled. | `null` |
+    | `storage_backend`   | How semantic memory stores its data: `auto`, `pgvector`, `neo4j` or `vector_store`. `auto` uses Neo4j when `database` is a Neo4j database and pgvector when it is a PostgreSQL database; any other SQL database, such as SQLite, needs `vector_store`. `vector_store` uses `feature_store` and `vector_collection` instead of `database`, and semantic memory is turned off when either is unset. `pgvector` needs the `postgres` extra. | `auto` |
+    | `feature_store`     | The ID of a SQL database defined in `resources.databases` that stores semantic features when `storage_backend` is `vector_store`. | `null` |
+    | `vector_collection` | The ID of a vector store defined in `resources.databases` that stores semantic feature embeddings when `storage_backend` is `vector_store`. | `null` |
+    | `config_database`   | The ID of a SQL database used for semantic configuration metadata. Required when semantic memory is enabled. | `null` |
     | `with_config_cache` | Whether to use an in-memory cache for semantic memory configurations. | `true` |
     | `ingestion_trigger_messages` | Number of pending messages before semantic ingestion triggers. | `5` |
     | `ingestion_trigger_age` | Max age of pending messages before ingestion triggers (duration in HH:MM:SS). | `00:05:00` |
+    | `missing_episode_grace_period_sec` | Seconds to retain semantic history for a missing episode while its storage write may still complete. | `30` |
   </Accordion>
 
   <Accordion title="Session Manager">
@@ -228,6 +250,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
       | Parameter | Description                                                                 | Default    |
       |-----------|-----------------------------------------------------------------------------|------------|
       | `database`| The ID of a database defined in `resources.databases` for session data storage. | *Required* |
+      | `tombstone_retention_seconds` | Seconds between a project's deletion and the start of the purge that deletes its stored data. It must be longer than any request takes to finish its writes. | `86400` |
     </Accordion>
 
   <Accordion title="Server">
@@ -254,6 +277,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     |-----------|-------------|---------|
     | `host`    | API server interface host. | `localhost` |
     | `port`    | API server port. | `8080` |
+    | `metrics_port` | Port for a Prometheus metrics endpoint served from its own thread, so it answers while the server is busy. With `MEMMACHINE_WORKERS` above 1, it reports every worker. | unset |
   </Accordion>
 
   <Accordion title="Prompt">
@@ -300,8 +324,13 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
   <Accordion title="Resources">
     This section centralizes the definitions of various external resources, which can then be referenced by ID in other parts of the configuration. 
 
+    A secret setting, such as `password`, `api_key`, `token`, `cohere_key`, or an AWS credential, can name an environment variable instead of holding the value: write `$NAME` or `${NAME}`, and the server reads the variable when it loads the file. A reference to a variable that isn't set is kept as written. A reference also resolves inside a longer value, and a `$` can't be escaped, so a value written out in full changes if it contains `$` followed by the name of a variable that is set. Under Docker Compose, the server sees only the variables listed in the `memmachine` service's `environment` in `docker-compose.yml`, so add the variable there; setting it in `.env` alone doesn't pass it to the server.
+
     ### Databases
-    Defines connections to various database backends (Neo4j, PostgreSQL, SQLite).
+    Defines connections to various database backends. Relational and graph
+    databases store structured memory data; VectorStore providers such as
+    Qdrant, Milvus, SQLiteVectorStore, and SQLiteVec back event-memory and
+    vector-backed semantic-memory indexes.
     <Tabs>
     <Tab title="Parameters">
       ```yaml
@@ -325,6 +354,25 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
             provider: sqlite
             config:
               path: sqlite_test.db
+          qdrant_vector_store:
+            provider: qdrant
+            config:
+              host: localhost
+              port: 6333
+              grpc_port: 6334
+              prefer_grpc: false
+              https: false
+              request_timeout_seconds: 30
+              # pool_size: 100
+              # api_key: $QDRANT_API_KEY
+          milvus_vector_store:
+            provider: milvus
+            config:
+              uri: http://localhost:19530
+              # uri: https://example.api.gcp-us-west1.zillizcloud.com
+              # token: $MILVUS_TOKEN
+              # db_name: default
+              request_timeout_seconds: 30
       ```
     </Tab>
     <Tab title="With Comments">
@@ -332,30 +380,48 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     resources:
         databases:
           profile_storage:
-            provider: postgres # The database provider type: `neo4j`, `postgres`, or `sqlite`
+            provider: postgres # Relational database provider
             config: # A dictionary containing provider-specific configuration
               host: localhost # Hostname for the database
               port: 5432 # Port number for the database connection
               user: postgres # Username for database authentication
               db_name: postgres # Database name
               password: <YOUR_PASSWORD_HERE> # Password for database authentication
-          my_storage_id: # he specific configuration for the system's internal graph store
-            provider: neo4j #The database provider type: `neo4j`, `postgres`, or `sqlite`
+          my_storage_id: # The specific configuration for the internal graph store
+            provider: neo4j # Graph database provider
             config: # A dictionary containing provider-specific configuration
               uri: 'bolt://localhost:7687' # The URI for the given database
               username: neo4j. # Username for internal graph store authentication
               password: <YOUR_PASSWORD_HERE> # Password for graph store authentication
           sqlite_test: # The configuration for the SQLite database used for testing
-            provider: sqlite #The database provider type: `neo4j`, `postgres`, or `sqlite`
+            provider: sqlite # Local relational database provider
             config: # A dictionary containing provider-specific configuration
-              path: sqlite_test.db. # The path for the given database
+              path: sqlite_test.db # The database file's path, relative to this file's directory unless absolute
+          qdrant_vector_store: # VectorStore for event or vector-backed semantic memory
+            provider: qdrant # Qdrant server or Qdrant Cloud
+            config:
+              host: localhost # Qdrant host
+              port: 6333 # REST port
+              grpc_port: 6334 # gRPC port
+              prefer_grpc: false # Use gRPC instead of REST
+              https: false # Use TLS
+              request_timeout_seconds: 30 # Bounds every request to Qdrant
+              # pool_size: 100 # Most connections per client to a remote Qdrant
+              # api_key: $QDRANT_API_KEY # Required for Qdrant Cloud
+          milvus_vector_store: # VectorStore for event or vector-backed semantic memory
+            provider: milvus # Milvus server or Zilliz Cloud
+            config:
+              uri: http://localhost:19530 # Milvus server or Zilliz Cloud endpoint
+              # token: $MILVUS_TOKEN # Required for Zilliz Cloud or auth-enabled Milvus
+              # db_name: default # Optional Milvus database name
+              request_timeout_seconds: 30 # Bounds every request to Milvus
       ```
     </Tab>
     </Tabs>
       **Parameter Descriptions:**
       | Parameter     | Description                                                          | Default     |
       |---------------|----------------------------------------------------------------------|-------------|
-      | `provider`    | The database provider type: `neo4j`, `postgres`, or `sqlite`.        | *Required*  |
+      | `provider`    | The database provider type: `neo4j`, `postgres`, `sqlite`, `nebula_graph`, `qdrant`, `milvus`, `sqlite_vector_store`, or `sqlite_vec_vector_store`. | *Required*  |
       | `config`      | A dictionary containing provider-specific configuration.             | *Required*  |
       | `config.host` | Hostname for the database (e.g., `localhost`).                       | Depends on provider |
       | `config.port` | Port number for the database connection.                             | Depends on provider |
@@ -363,10 +429,18 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
       | `config.db_name`| Database name (for `postgres`).                                    | Depends on provider |
       | `config.password`| Password for database authentication.                             | Depends on provider |
       | `config.uri`  | The URI for the given database.                                      | Depends on provider |
-      | `config.path`  | The path for the given database.                                    | Depends on provider |
+      | `config.token` | Milvus auth token for Zilliz Cloud or auth-enabled Milvus server.   | `""` |
+      | `config.metrics_factory_id` | ID of the metrics exporter factory the database reports to: operation latencies for Qdrant, Milvus, and Neo4j, and connection pool usage for Postgres and SQLite. | `prometheus` |
+      | `config.request_timeout_seconds` | Qdrant and Milvus: whole seconds a request to the vector store may take before the client gives up; must be positive. | `30` |
+      | `config.pool_size` | Qdrant: most connections each client opens to a remote Qdrant (requests beyond it wait for a free one); also the gRPC channel count with `prefer_grpc`, on localhost too. Over HTTP, no effect on localhost; must be positive. Unset keeps the client's defaults. | unset |
+      | `config.max_varchar_length` | Milvus: bytes a declared string property can hold, at most the server's `proxy.maxVarCharLength`. A native collection keeps the length it was created with. | `65535` |
+      | `config.purge_batch_size` | Milvus: the most entities one purge round lists and deletes, at most the server's `quotaAndLimits.limits.maxQueryResultWindow`. | `10000` |
+      | `config.path`  | The database file's path. A relative `config.path` or `config.index_directory` is relative to the configuration file's directory. | Depends on provider |
       | `config.username` | Username for internal graph store authentication.                | Depends on provider |
       | `my_storage_id` | The specific configuration for the system's internal graph store.  | *Required*  |
       | `sqlite_test` | The configuration for the SQLite database used for testing.          | *Required*  |
+
+      The `neo4j`, `sqlite` and `sqlite_vector_store` providers are installed by default. The others need an extra of `memmachine-server`: `postgres` for `postgres`, `nebula` for `nebula_graph`, `qdrant` for `qdrant`, `milvus` for `milvus`, and `sqlite-vec` for `sqlite_vec_vector_store`.
 
 
   ### Embedders
@@ -445,6 +519,8 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     | `config.model_id` | Bedrock model ID.                                                    | *Required for Bedrock*   |
     | `similarity_metric` | Defines the mathematical method used to compare two vectors for relevance (e.g., cosine). | *Required for Bedrock*   |
 
+    The `amazon-bedrock` provider needs the `bedrock` extra of `memmachine-server`.
+
   ### Language Models
     Defines various language models for tasks like summarization and generation.
   <Tabs>
@@ -455,7 +531,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         openai_model:
           provider: openai-responses
           config:
-            model: "gpt-4o-mini"
+            model: "gpt-6-luna"
             api_key: <YOUR_API_KEY>
             base_url: "https://api.openai.com/v1"
         aws_model:
@@ -480,7 +556,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         openai_model: # Language Model ID
           provider: openai-responses # The language model provider type
           config: # A dictionary containing provider-specific configuration
-            model: "gpt-4o-mini" # Model name
+            model: "gpt-6-luna" # Model name
             api_key: <YOUR_API_KEY> # API key for OpenAI.
             base_url: "https://api.openai.com/v1" # The base URL for the model
         aws_model: # Language Model ID
@@ -504,7 +580,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     |-------------------|----------------------------------------------------------------------|--------------------------|
     | `provider`        | The language model provider type: `openai-responses`, `openai-chat-completions`, `amazon-bedrock`. | *Required*               |
     | `config`          | A dictionary containing provider-specific configuration.             | *Required*               |
-    | `config.model`    | Model name (e.g., `gpt-4o-mini` for OpenAI).                         | Depends on provider      |
+    | `config.model`    | Model name (e.g., `gpt-6-luna` for OpenAI).                         | Depends on provider      |
     | `config.api_key`  | API key for OpenAI.                                                  | *Required for OpenAI*    |
     | `config.base_url`  | The base URL for the model                                          | Depends on provider      |
     | `config.region`   | AWS region for Bedrock.                                              | *Required for Bedrock*   |
@@ -512,7 +588,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     | `config.aws_secret_access_key` | AWS secret access key for Bedrock.                      | *Required for Bedrock*   |
     | `config.model_id` | Bedrock model ID.                                                    | *Required for Bedrock*   |
 
-
+    The `amazon-bedrock` provider needs the `bedrock` extra of `memmachine-server`.
 
     ### Rerankers
     Defines various reranking strategies used to reorder search results for improved relevance.
@@ -542,6 +618,12 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
         aws_access_key_id: <AWS_ACCESS_KEY_ID>
         aws_secret_access_key: <AWS_SECRET_ACCESS_KEY>
         model_id: "amazon.rerank-v1:0"
+    cohere_reranker_id:
+      provider: "cohere"
+      config:
+        cohere_key: <COHERE_API_KEY>
+        # cohere_key: $COHERE_API_KEY
+        model: "rerank-english-v3.0"
     ```
     </Tab>
     <Tab title="With Comments">
@@ -569,6 +651,13 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
               aws_access_key_id: <AWS_ACCESS_KEY_ID> # AWS access key ID for Bedrock
               aws_secret_access_key: <AWS_SECRET_ACCESS_KEY> # AWS secret access key for Bedrock
               model_id: "amazon.rerank-v1:0" # Bedrock model ID
+          cohere_reranker_id:
+            provider: "cohere" # The reranker provider type
+            config: # A dictionary containing provider-specific configuration
+              cohere_key: <COHERE_API_KEY> # API key for Cohere or the server at base_url
+              # cohere_key: $COHERE_API_KEY # Or read the key from an environment variable
+              model: "rerank-english-v3.0" # Rerank model
+              # base_url: "http://localhost:8000" # Base URL of a Cohere-compatible rerank API
     ```
     </Tab>
     </Tabs>
@@ -578,15 +667,99 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
     | Parameter         | Description                                                          | Default                  |
     |-------------------|----------------------------------------------------------------------|--------------------------|
     | `my_reranker_id`   | The reranker and reranker types you specify.                         | *Required*               |
-    | `provider`        | The reranker provider type: `bm25`, `amazon-bedrock`, `cross-encoder`, `embedder`, `identity`, `rrf-hybrid`. | *Required*               |
+    | `provider`        | The reranker provider type: `bm25`, `amazon-bedrock`, `cohere`, `cross-encoder`, `embedder`, `identity`, `rrf-hybrid`. | *Required*               |
     | `config`          | A dictionary containing provider-specific configuration.             | *Required*               |
     | `config.reranker_ids` | List of reranker IDs to combine for `rrf-hybrid`.                | *Required for rrf-hybrid*|
     | `config.model_name`| Model name for `cross-encoder`.                                     | Depends on provider |
+    | `config.cross_encoder_kwargs` | Keyword arguments for sentence-transformers' `CrossEncoder` in `cross-encoder`, such as `prompts`, `default_prompt_name`, `max_length`, or `model_kwargs`. It can't contain `model_name_or_path` or `model_name` (set `config.model_name` instead), or `activation_fn` (or its old name, `default_activation_function`), `modules`, or `model_card_data`, which take Python objects. | Empty |
     | `config.embedder_id`| ID of an embedder for `embedder` reranker.                         | *Required for embedder*  |
     | `config.region`   | AWS region for Bedrock.                                              | *Required for Bedrock*   |
     | `config.aws_access_key_id` | AWS access key ID for Bedrock.                              | *Required for Bedrock*   |
     | `config.aws_secret_access_key` | AWS secret access key for Bedrock.                      | *Required for Bedrock*   |
     | `config.model_id` | Bedrock model ID.                                                    | *Required for Bedrock*.   |
+    | `config.cohere_key` | API key for `cohere`: a Cohere API key, or the key of the server at `config.base_url`. | *Required for cohere* |
+    | `config.model` | Rerank model for `cohere`. | `rerank-english-v3.0` |
+    | `config.base_url` | Base URL of a Cohere-compatible rerank API for `cohere`, such as a vLLM server. | Cohere's API |
+    | `config.additional_body_parameters` | Fields merged into the body of every `cohere` rerank request, such as the `instruction` that vLLM accepts. It can't contain `model`, `query`, `documents`, or `top_n`. | Empty |
+    | `config.query_template` | Template for the query text that `cohere` sends. It must contain `{query}` and no other field. It's filled with Python's `str.format`, so a literal brace is written `{{` or `}}`. | The query as is |
+    | `config.document_template` | Template for the text of each document that `cohere` sends. It must contain `{document}` and no other field. It's filled with Python's `str.format`, so a literal brace is written `{{` or `}}`. | The document as is |
+
+    The `amazon-bedrock` provider needs the `bedrock` extra of `memmachine-server`, `cohere` needs the `cohere` extra, and `cross-encoder` needs the `gpu` extra.
+
+    **Reranker prompts:** some rerankers, such as Qwen3-Reranker, also read an instruction that says what kind of search they rank for. A `cohere` reranker sends one through `config.additional_body_parameters` to a server that reads it, such as vLLM, or puts it in the query text with `config.query_template`. vLLM's rerank API accepts `instruction` and `chat_template_kwargs` from version 0.22.0, and passes them to the score template the server is started with through `--chat-template`, such as vLLM's `examples/pooling/score/template/qwen3_reranker.jinja` for Qwen3-Reranker. A vLLM server started without `--chat-template` ignores them; for that case, see the Qwen3-Reranker templates below. Cohere's own rerank API has no instruction field. A reranker's prompt is fixed by its configuration, so to rank with different prompts, configure a reranker for each and select it by ID. This example runs two rerankers on one vLLM server:
+
+    ```yaml
+    resources:
+      rerankers:
+        memory_search:
+          provider: "cohere"
+          config:
+            cohere_key: <API_KEY>
+            base_url: "http://vllm:8000"
+            model: "Qwen/Qwen3-Reranker-8B"
+            additional_body_parameters:
+              instruction: "Given a question, retrieve the memories that answer it"
+        agent_search:
+          provider: "cohere"
+          config:
+            cohere_key: <API_KEY>
+            base_url: "http://vllm:8000"
+            model: "Qwen/Qwen3-Reranker-8B"
+            additional_body_parameters:
+              instruction: "Given a search by an agent, retrieve the passages that help it"
+
+    episodic_memory:
+      long_term_memory:
+        reranker: memory_search
+
+    retrieval_agent:
+      reranker: agent_search
+    ```
+
+    `config.query_template` and `config.document_template` add text around the query and around each document. The server's template decides how it joins the two: their order, and any text between them. With a server template that only joins them, query first, the two templates set the whole text the model reads, such as `query_template: "Question: {query}\nMemory: "` with `document_template: "{document}\nAnswer:"`. A server can cut a long document short, as Cohere's API does at `max_tokens_per_doc`, and text after `{document}` is then cut with it. Put text that must always reach the model in `config.query_template` or in the server's template.
+
+    A vLLM server that serves Qwen3-Reranker without `--chat-template` scores the query and each document joined together as they are. There, the two templates can send the model's whole prompt, in the format its model card gives, with the instruction written into the query template:
+
+    ```yaml
+    query_template: "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a question, retrieve the memories that answer it\n<Query>: {query}\n"
+    document_template: "<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    ```
+
+    The end of this prompt follows the document, so don't set `max_tokens_per_doc` with these templates: it would cut that end off a long document. Don't use them on a server started with `--chat-template` either, since its template would wrap the prompt a second time.
+
+    When you run the server, its template can take that text as variables instead. For a model that vLLM serves with a score template, which you set with `--chat-template`, vLLM passes a rerank request's `chat_template_kwargs` to the template. A score template such as this one:
+
+    ```jinja
+    {{ part1 }}{{ (messages | selectattr("role", "eq", "query") | first).content }}{{ part2 }}{{ (messages | selectattr("role", "eq", "document") | first).content }}{{ part3 }}
+    ```
+
+    lets each reranker set the text through `config.additional_body_parameters`:
+
+    ```yaml
+    additional_body_parameters:
+      chat_template_kwargs:
+        part1: "<text before the query>"
+        part2: "<text between the query and the document>"
+        part3: "<text after the document>"
+    ```
+
+    A score template that places the document first gives the other order.
+
+    **Cross-encoder prompts:** a `cross-encoder` reranker passes `config.cross_encoder_kwargs` to sentence-transformers' `CrossEncoder` when it loads the model, so it can set the model's prompts. `prompts` maps each prompt name to its text, and `default_prompt_name` picks the prompt applied to every search. For a model that reads plain text, the prompt is put before the query. For a model with a chat template, such as Qwen3-Reranker, it is passed as the system message, which Qwen3-Reranker's template reads as its instruction. Set a prompt only for a model whose model card says it takes an instruction: other models weren't trained to read one, and it can make their ranking worse. Some models ship their own prompts: `Qwen/Qwen3-Reranker-0.6B` ships a `query` prompt with the web-search instruction and applies it by default, so setting `query` replaces the instruction:
+
+    ```yaml
+    resources:
+      rerankers:
+        memory_search:
+          provider: "cross-encoder"
+          config:
+            model_name: "Qwen/Qwen3-Reranker-0.6B"
+            cross_encoder_kwargs:
+              prompts:
+                query: "Given a question, retrieve the memories that answer it"
+    ```
+
+    A reranker applies only its default prompt. So that a misspelled prompt name can't leave the model's own prompt in place, a reranker fails to load, with an error that names the prompt, when a prompt you set isn't the default one, even an empty one. Each `cross-encoder` reranker loads its own copy of the model, so two rerankers with different prompts need the model's memory twice.
 
   </Accordion>
 </AccordionGroup>
@@ -594,6 +767,8 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa
 ## Proxy Configuration
 
 If you are deploying MemMachine behind a corporate proxy, you may need to configure it to route traffic through your proxy server and trust custom Certificate Authorities (CAs).
+
+If some hosts must be reached without the proxy, such as a model or rerank server on your own network, list them in `NO_PROXY`, set the same way as the variables below. Otherwise their requests go to the proxy too.
 
 ### Docker Compose
 
@@ -629,6 +804,7 @@ If you are running MemMachine directly on your host machine (e.g., using `pip` o
   export HTTPS_PROXY="http://proxy.example.com:8080"
   export SSL_CERT_FILE="/path/to/custom-ca-cert.pem"
 
+  memmachine-server prepare
   memmachine-server
   ```
 
@@ -640,6 +816,7 @@ If you are running MemMachine directly on your host machine (e.g., using `pip` o
   $env:HTTPS_PROXY = "http://proxy.example.com:8080"
   $env:SSL_CERT_FILE = "C:\path\to\custom-ca-cert.pem"
 
+  memmachine-server prepare
   memmachine-server
   ```
 

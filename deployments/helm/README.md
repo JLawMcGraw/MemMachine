@@ -1,6 +1,6 @@
 # MemMachine Helm Chart
 
-Deploys MemMachine with optional in-cluster PostgreSQL (pgvector) and Neo4j. Both databases can be replaced with external instances via `postgres.enabled=false` / `neo4j.enabled=false`.
+Deploys MemMachine with optional in-cluster PostgreSQL (pgvector), Neo4j and Qdrant. All three can be replaced with external instances via `postgres.enabled=false` / `neo4j.enabled=false` / `qdrant.enabled=false`.
 
 ## Chart Info
 
@@ -44,7 +44,7 @@ postgres-pvc         neo4j-pvc              ← only if enabled: true
  postgresql/data)
 ```
 
-**Startup order**: Two `initContainers` (`wait-for-postgres`, `wait-for-neo4j`) use `busybox` + `nc` to poll TCP connectivity before the main container starts. The host/port probed are taken from `postgres.host`/`postgres.port` and `neo4j.host`/`neo4j.port`, so they work for both in-cluster and external endpoints.
+**Startup order**: Three `initContainers` (`wait-for-postgres`, `wait-for-neo4j`, `wait-for-qdrant`) use `busybox` + `nc` to poll TCP connectivity before the main container starts. The host/port probed are taken from `postgres.host`/`postgres.port` `neo4j.host`/`neo4j.port` and `qdrant.host`/`qdrant.port`, so they work for both in-cluster and external endpoints. After them, a `prepare` init container runs `memmachine-server prepare`, and the main container starts only once it has succeeded.
 
 **Network model**: When deployed in-cluster, PostgreSQL and Neo4j are only reachable inside the cluster (ClusterIP). When `enabled: false`, MemMachine connects directly to the externally configured host. Only the MemMachine API is exposed externally via a NodePort.
 
@@ -59,6 +59,7 @@ postgres-pvc         neo4j-pvc              ← only if enabled: true
 | MemMachine           | Deployment | `memmachine-service`           | NodePort 31001 → :80 → pod:8080 | Always                 |
 | PostgreSQL (pgvector)| Deployment | `memmachine-postgres`          | ClusterIP :5432                 | `postgres.enabled=true`|
 | Neo4j                | Deployment | `memmachine-neo4j`             | ClusterIP :7687, :7474, :7473   | `neo4j.enabled=true`   |
+| Qdrant               | Deployment | `memmachine-qdrant`            | ClusterIP `qdrant.port`, `qdrant.grpcPort` (6333, 6334) | `qdrant.enabled=true`  |
 
 ### Persistent Storage
 
@@ -67,18 +68,20 @@ Up to three PVCs are created, all using the same `storageClass` and `pvcSize`:
 | PVC name         | Mounted in     | Mount path                    | Purpose                         | Conditional?           |
 |------------------|----------------|-------------------------------|---------------------------------|------------------------|
 | `neo4j-pvc`      | Neo4j pod      | `/data`                       | Graph data, indexes, plugins    | `neo4j.enabled=true`   |
-| `postgres-pvc`   | PostgreSQL pod | `/var/lib/postgresql/data`    | Relational/vector data          | `postgres.enabled=true`|
+| `qdrant-pvc`     | Qdrant pod     | `/qdrant/storage`             | Vector collections and payloads | `qdrant.enabled=true`  |
+| `postgres-pvc`   | PostgreSQL pod | `/var/lib/postgresql`    | Relational/vector data          | `postgres.enabled=true`|
 | `memmachine-pvc` | MemMachine pod | `/app/data`                   | Application logs and data files | Always                 |
 
 All PVCs request `ReadWriteMany` (RWX) access mode. This requires a StorageClass that supports RWX (e.g., NFS-backed provisioners like `nfs-client`).
 
 ### Secrets
 
-All three secrets are always created regardless of `postgres.enabled` / `neo4j.enabled`.
+The first three secrets are always created regardless of `postgres.enabled` / `neo4j.enabled`; `qdrant-secret` is optional.
 
 | Secret name          | Keys                                          | Consumed by                                                                   |
 |----------------------|-----------------------------------------------|-------------------------------------------------------------------------------|
 | `postgres-secret`    | `POSTGRES_PASSWORD`                           | PostgreSQL deployment (when in-cluster); MemMachine deployment env var        |
+| `qdrant-secret`      | `QDRANT_API_KEY`                              | Only when `qdrant.apiKey` is set and `qdrant.existingSecret` is not. MemMachine env var (`api_key: $QDRANT_API_KEY`); Qdrant `QDRANT__SERVICE__API_KEY` (when in-cluster) |
 | `memmachine-secrets` | `OPENAI_API_KEY`                              | MemMachine deployment env var; `api_key` for LLM and embedder in configuration.yml |
 | `neo4j-secret`       | `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_AUTH`  | Neo4j deployment `NEO4J_AUTH` (when in-cluster); MemMachine deployment env vars |
 
@@ -100,10 +103,12 @@ All three secrets are always created regardless of `postgres.enabled` / `neo4j.e
 | `templates/memmachine-configmaps.yaml` | ConfigMap × 2            | `memmachine-config` (configuration.yml) and `memmachine-env-config` (.env) |
 | `templates/neo4j-deployment.yaml`      | Deployment (neo4j)       | Neo4j with APOC + GDS plugins, PVC for data                     |
 | `templates/neo4j-service.yaml`         | Service (ClusterIP)      | Internal Neo4j access (Bolt 7687, HTTP 7474, HTTPS 7473)        |
+| `templates/qdrant-deployment.yaml`     | Deployment (qdrant)      | Qdrant vector store, PVC for storage                            |
+| `templates/qdrant-service.yaml`        | Service (ClusterIP)      | Internal Qdrant access (REST `qdrant.port`, gRPC `qdrant.grpcPort`) |
 | `templates/postgres-deployment.yaml`   | Deployment (memmachine-postgres) | PostgreSQL with pgvector, credentials from Secret           |
 | `templates/postgres-service.yaml`      | Service (ClusterIP)      | Internal PostgreSQL access on port 5432                         |
-| `templates/pvc.yaml`                   | PersistentVolumeClaim × 1–3 | `memmachine-pvc` always; `neo4j-pvc` if `neo4j.enabled`; `postgres-pvc` if `postgres.enabled` |
-| `templates/secrets.yaml`               | Secret × 3               | `postgres-secret`, `memmachine-secrets`, `neo4j-secret` — all always created |
+| `templates/pvc.yaml`                   | PersistentVolumeClaim × 1–4 | `memmachine-pvc` always; `neo4j-pvc` if `neo4j.enabled`; `postgres-pvc` if `postgres.enabled`; `qdrant-pvc` if `qdrant.enabled` |
+| `templates/secrets.yaml`               | Secret × 3–4             | `postgres-secret`, `memmachine-secrets`, `neo4j-secret` always; `qdrant-secret` when `qdrant.apiKey` is set without `qdrant.existingSecret` |
 
 ---
 
@@ -124,7 +129,11 @@ episodic_memory:
   long_term_memory:
     embedder: default_embedder     # references resources.embedders.default_embedder
     reranker: my_reranker_id       # references resources.rerankers.my_reranker_id
-    vector_graph_store: db_neo4j   # references resources.databases.db_neo4j
+    backend: event                 # the default; backend: declarative instead
+                                   # wires vector_graph_store: db_neo4j
+    vector_store: event_vector_store  # references resources.databases.event_vector_store
+    segment_store: db_postgres     # references resources.databases.db_postgres
+    partition_registry: db_postgres  # references resources.databases.db_postgres
   short_term_memory:
     llm_model: default_model       # references resources.language_models.default_model
     message_capacity: 500
@@ -146,6 +155,7 @@ resources:
   databases:
     db_postgres: { provider: postgres, config: { host, port, user, password: $POSTGRES_PASSWORD, ... } }
     db_neo4j:    { provider: neo4j,    config: { uri, username: $NEO4J_USER, password: $NEO4J_PASSWORD, pool, ... } }
+    event_vector_store: { provider: qdrant, config: { host, port, grpc_port, prefer_grpc, https, api_key: $QDRANT_API_KEY (only when a key is configured) } }
   embedders:
     default_embedder: { provider, config: { model, api_key: $OPENAI_API_KEY, base_url, dimensions } }
   language_models:
@@ -192,6 +202,90 @@ Resource IDs used in top-level sections (`default_model`, `default_embedder`, `d
 | `neo4j.resources.requests.memory`     | `1Gi`                 | Memory request (covers JVM heap initial 512m + overhead) |
 | `neo4j.resources.limits.memory`       | `2Gi`                 | Memory limit (covers heap.max 1G + page cache + OS overhead) |
 
+### Upgrading PostgreSQL 16 → 18
+
+`postgres.image` is `pgvector/pgvector:pg18` and `postgres-pvc` now mounts at
+`/var/lib/postgresql`, not `/var/lib/postgresql/data`. PG18 images store data in a
+major-version subdirectory (`/var/lib/postgresql/18/docker`), so the mount point moved
+with it.
+
+**This is a breaking change for an existing deployment.** A PG16 data directory cannot be
+read by PG18; the container detects the old layout and exits with a clear error rather
+than starting, so nothing is silently lost — but nothing starts either, until the data is
+migrated.
+
+To migrate, dump from 16 and restore into 18:
+
+```bash
+# with the old chart version still running
+kubectl exec deploy/postgres -- pg_dumpall -U memmachine > dump.sql
+# upgrade the release, then load the dump into the fresh PG18 volume
+kubectl exec -i deploy/postgres -- psql -U memmachine -d memmachine < dump.sql
+```
+
+A new deployment needs none of this.
+
+### Choosing the long-term memory backend
+
+The two vector stores are alternatives, not peers, and the server config treats
+them as a discriminated union — exactly one applies. `episodicMemory.longTermMemory.backend`
+picks which, and the chart deploys only the store that choice needs:
+
+| `backend`     | Store deployed | `long_term_memory` wiring                            |
+|---------------|----------------|------------------------------------------------------|
+| `event` (default) | Qdrant     | `vector_store: event_vector_store`, `segment_store: db_postgres`, `partition_registry: db_postgres` |
+| `declarative` | Neo4j          | `vector_graph_store: db_neo4j`                        |
+
+```bash
+helm upgrade --install memmachine . --set episodicMemory.longTermMemory.backend=declarative
+```
+
+Any other value fails the render with an error naming the two accepted values.
+
+> **Upgrading a release installed before chart 0.2.0:** those releases ran Neo4j,
+> and the default is now `event`. A plain `helm upgrade` would switch the backend
+> and **delete the Neo4j Deployment, Service and `neo4j-pvc`** — and with it the
+> stored memories, depending on the StorageClass reclaim policy. Pin the old
+> backend when upgrading:
+>
+> ```bash
+> helm upgrade memmachine . --set episodicMemory.longTermMemory.backend=declarative
+> ```
+
+The unused store's Deployment, Service and PVC are skipped even if its `enabled`
+flag is left `true`, so switching the backend is a single value. `neo4j.enabled`
+and `qdrant.enabled` keep their existing meaning — in-cluster versus an external
+host — and only apply to whichever store the backend actually uses.
+
+### Qdrant (`qdrant.*`)
+
+Vector store for the event-backed long-term memory. Wire it via
+`episodic_memory.long_term_memory.vector_store: event_vector_store`.
+
+| Key                    | Default                | Description |
+|------------------------|------------------------|-------------|
+| `qdrant.enabled`       | `true`                 | Deploy in-cluster Qdrant. Set to `false` to skip the Deployment/Service/PVC and use an external host |
+| `qdrant.host`          | `memmachine-qdrant`    | Internal service name; override when `enabled: false` |
+| `qdrant.port`          | `6333`                 | REST port |
+| `qdrant.grpcPort`      | `6334`                 | gRPC port |
+| `qdrant.image`         | `qdrant/qdrant:v1.19.1`| Container image |
+| `qdrant.prefer_grpc`   | `false`                | Talk gRPC instead of REST |
+| `qdrant.https`         | `false`                | Use TLS; set for Qdrant Cloud |
+| `qdrant.apiKey`        | `""`                   | API key (required for Qdrant Cloud). Stored in `qdrant-secret`, never in the ConfigMap. Prefer `existingSecret` |
+| `qdrant.existingSecret`| `""`                   | Name of a Secret you manage with a `QDRANT_API_KEY` key; takes precedence over `apiKey` |
+| `qdrant.resources`     | 250m / 512Mi, 2Gi limit| Pod resource requests and limits |
+
+With either key option set, MemMachine gets it as the `QDRANT_API_KEY` env var
+(referenced from `configuration.yml` as `api_key: $QDRANT_API_KEY`), and the
+in-cluster Qdrant enforces it via `QDRANT__SERVICE__API_KEY`. To keep the key out
+of values entirely:
+
+```bash
+kubectl create secret generic my-qdrant-key --from-literal=QDRANT_API_KEY=...
+helm upgrade --install memmachine . --set qdrant.existingSecret=my-qdrant-key
+```
+
+
 ### PostgreSQL (`postgres.*`)
 
 | Value                    | Default                  | Description                        |
@@ -214,7 +308,7 @@ Resource IDs used in top-level sections (`default_model`, `default_embedder`, `d
 | Value                              | Default                                          | Description                                   |
 |------------------------------------|--------------------------------------------------|-----------------------------------------------|
 | `memmachine.image`                 | `docker.io/memmachine/memmachine`                | Container image                               |
-| `memmachine.tag`                   | `v0.2.6-cpu`                                     | Image tag                                     |
+| `memmachine.tag`                   | `latest`                                         | Image tag                                     |
 | `memmachine.pullPolicy`            | `IfNotPresent`                                   | Image pull policy                             |
 | `memmachine.openaiApiKey`          | `<OPENAI_API_KEY>`                               | Stored in `memmachine-secrets`; injected as `OPENAI_API_KEY` env var and used as `api_key` for LLM and embedder |
 | `memmachine.config.loggingLevel`   | `INFO`                                           | Controls `FAST_MCP_LOG_LEVEL` env var         |
@@ -223,7 +317,7 @@ Resource IDs used in top-level sections (`default_model`, `default_embedder`, `d
 | `memmachine.config.gatewayUrl`     | `http://localhost:8080`                          | `GATEWAY_URL` env var                         |
 | `memmachine.model.provider`        | `openai-responses`                               | LLM provider type                             |
 | `memmachine.model.base_url`        | `https://api.openai.com/v1`                      | LLM API base URL                              |
-| `memmachine.model.model_path`      | `gpt-5-mini`                                     | LLM model name                                |
+| `memmachine.model.model_path`      | `gpt-6-luna`                                     | LLM model name                                |
 | `memmachine.embedder.provider`     | `openai`                                         | Embedder provider type                        |
 | `memmachine.embedder.base_url`     | `https://api.openai.com/v1`                      | Embedder API base URL                         |
 | `memmachine.embedder.model_path`   | `text-embedding-3-small`                         | Embedding model name                          |
@@ -332,8 +426,35 @@ kubectl logs -n memmachine deployment/memmachine -f
 
 Access the API from outside the cluster:
 ```bash
-curl http://<node-ip>:31001/api/v2/health
+curl http://<node-ip>:31001/api/v2/ready
 ```
+
+### Health probes
+
+The readiness probe uses `/api/v2/ready`, which answers 503 while a required
+database does not answer, so Kubernetes stops routing requests to the pod
+until it recovers. A required database is one a default add or search on a
+new project reaches: the session and episode databases, the chosen long-term
+memory backend's store, and semantic memory's databases while semantic memory
+is enabled. With this chart's default configuration, every database it names
+is required. Any other database the configuration names, such as the other
+backend's store or the store of a disabled section, is checked and reported
+with `required: false`; while one of those fails the endpoint answers 200
+with status `degraded`, because every replica shares it and taking them all
+out of service would refuse requests that do not use it. A database that is
+only listed under `resources.databases` is not checked. Probes and scripts
+should act on the status code; the body says which database failed.
+
+The liveness probe uses `/api/v2/live`, which answers whenever the server
+runs, so a database outage does not restart the pod.
+
+> **Keeping chart 0.2.0 or earlier, or your own manifests, with a newer
+> image:** those probe liveness and readiness on `/api/v2/health`, a path
+> that image does not serve, so the pod never becomes ready and Kubernetes
+> keeps restarting it. Point the liveness probe at `/api/v2/live` and the
+> readiness probe at `/api/v2/ready`. Both paths need an image that serves
+> them, which an older image does not. The chart at this version is meant for
+> the image released with it.
 
 ---
 
@@ -419,7 +540,7 @@ OpenAI is the default backend. Only the API key and model names need to be set:
 helm upgrade --install memmachine . \
   --namespace memmachine --create-namespace \
   --set memmachine.openaiApiKey=sk-... \
-  --set memmachine.model.model_path=gpt-4o-mini \
+  --set memmachine.model.model_path=gpt-6-luna \
   --set memmachine.embedder.model_path=text-embedding-3-small \
   --set memmachine.embedder.dimensions=1536
 ```
@@ -459,7 +580,7 @@ helm upgrade --install memmachine-30006 . \
 
 ### External Databases
 
-By default, the chart deploys PostgreSQL and Neo4j in-cluster. If you already operate your own database infrastructure, you can skip the in-cluster deployments and point MemMachine at external hosts.
+By default, the chart deploys PostgreSQL and Qdrant in-cluster (PostgreSQL and Neo4j with `backend=declarative`). If you already operate your own database infrastructure, you can skip the in-cluster deployments and point MemMachine at external hosts.
 
 #### External Postgres only
 
@@ -473,11 +594,24 @@ helm upgrade --install memmachine . \
 
 The in-cluster PostgreSQL Deployment, Service, and PVC are not created. `postgres-secret` is still created (MemMachine always needs `POSTGRES_PASSWORD`). MemMachine connects to `my-pg.example.com:5432` instead.
 
-#### External Neo4j only
+#### External Qdrant only
 
 ```bash
 helm upgrade --install memmachine . \
   --namespace memmachine --create-namespace \
+  --set qdrant.enabled=false \
+  --set qdrant.host=my-qdrant.example.com \
+  --set qdrant.existingSecret=my-qdrant-key   # if it requires an API key
+```
+
+The in-cluster Qdrant Deployment, Service, and PVC are not created. MemMachine connects to `my-qdrant.example.com:6333` instead.
+
+#### External Neo4j only (declarative backend)
+
+```bash
+helm upgrade --install memmachine . \
+  --namespace memmachine --create-namespace \
+  --set episodicMemory.longTermMemory.backend=declarative \
   --set neo4j.enabled=false \
   --set neo4j.host=my-neo4j.example.com \
   --set neo4j.port=7687
@@ -491,7 +625,7 @@ The in-cluster Neo4j Deployment, Service, and PVC are not created. MemMachine co
 helm upgrade --install memmachine . \
   --namespace memmachine --create-namespace \
   --set postgres.enabled=false --set postgres.host=pg.example.com \
-  --set neo4j.enabled=false --set neo4j.host=neo4j.example.com
+  --set qdrant.enabled=false --set qdrant.host=qdrant.example.com
 ```
 
 Only the MemMachine Deployment, Service, memmachine-pvc, two ConfigMaps, and three Secrets (`postgres-secret`, `memmachine-secrets`, `neo4j-secret`) are created.
@@ -537,5 +671,5 @@ helm uninstall memmachine -n memmachine
 
 > **Note:** Helm does not delete PVCs by default. To also remove persistent data:
 > ```bash
-> kubectl delete pvc -n memmachine neo4j-pvc postgres-pvc memmachine-pvc
+> kubectl delete pvc -n memmachine qdrant-pvc neo4j-pvc postgres-pvc memmachine-pvc --ignore-not-found
 > ```

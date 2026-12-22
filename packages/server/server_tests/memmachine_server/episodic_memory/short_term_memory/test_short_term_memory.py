@@ -31,7 +31,6 @@ def create_test_episode(**kwargs):
     """Helper function to create a valid Episode for testing."""
     defaults = {
         "uid": str(uuid.uuid4()),
-        "sequence_num": 1,
         "session_key": "session1",
         "episode_type": EpisodeType.MESSAGE,
         "content_type": ContentType.STRING,
@@ -51,10 +50,9 @@ class MockShortTermMemoryDataManager(SessionDataManager):
 
     def __init__(self):
         self.data = {}
-        self.tables_created = False
 
-    async def create_tables(self):
-        self.tables_created = True
+    async def prepare(self):
+        pass
 
     async def drop_tables(self):
         pass
@@ -75,9 +73,8 @@ class MockShortTermMemoryDataManager(SessionDataManager):
 
     async def close(self):
         self.data = {}
-        self.tables_created = False
 
-    async def create_new_session(
+    async def create_or_validate_session(
         self,
         session_key: str,
         configuration: dict[str, JsonValue],
@@ -93,6 +90,7 @@ class MockShortTermMemoryDataManager(SessionDataManager):
     async def get_session_info(
         self,
         session_key: str,
+        status: SessionDataManager.SessionStatus | None = None,
     ) -> SessionDataManager.SessionInfo:
         return SessionDataManager.SessionInfo(
             description="",
@@ -101,10 +99,13 @@ class MockShortTermMemoryDataManager(SessionDataManager):
             episode_memory_conf=EpisodicMemoryConf(
                 metrics_factory_id="prometheus", session_key=session_key
             ),
+            status=status.value if status is not None else "active",
         )
 
     async def get_sessions(
-        self, filters: dict[str, PropertyValue | None] | None = None
+        self,
+        filters: dict[str, PropertyValue | None] | None = None,
+        status: SessionDataManager.SessionStatus | None = None,
     ) -> list[str]:
         return []
 
@@ -116,6 +117,19 @@ class MockShortTermMemoryDataManager(SessionDataManager):
         short_term_memory_enabled: bool | None = None,
     ) -> None:
         pass
+
+    async def update_session_status(
+        self,
+        session_key: str,
+        status: str,
+    ) -> None:
+        pass
+
+    async def get_sessions_by_status(
+        self,
+        status: str,
+    ) -> list[str]:
+        return []
 
 
 T = TypeVar("T")
@@ -335,6 +349,60 @@ class TestSessionMemoryPublicAPI:
         ]
         assert mock_model.call_count == 4
 
+    async def test_query_completes_when_write_waits_during_summary(
+        self, memory, mock_model, monkeypatch
+    ):
+        """A waiting writer must not deadlock a query after summarization."""
+        summary_started = asyncio.Event()
+        finish_summary = asyncio.Event()
+        generate_response = mock_model.generate_response
+
+        async def blocking_generate_response(*args, **kwargs):
+            summary_started.set()
+            await finish_summary.wait()
+            return await generate_response(*args, **kwargs)
+
+        monkeypatch.setattr(mock_model, "generate_response", blocking_generate_response)
+        summarized_episode = create_test_episode(content="x" * 17)
+        query_task = None
+        write_task = None
+        try:
+            await memory.add_episodes([summarized_episode])
+            await summary_started.wait()
+
+            query_task = asyncio.create_task(
+                memory.get_short_term_memory_context(query="test")
+            )
+            await asyncio.sleep(0)
+            assert memory._lock._readers == 1
+
+            write_task = asyncio.create_task(
+                memory.add_episodes([create_test_episode(content="y")])
+            )
+            await asyncio.sleep(0)
+            assert memory._lock._read_gate.locked()
+
+            finish_summary.set()
+            _, pending = await asyncio.wait(
+                {query_task, write_task},
+                timeout=1,
+            )
+
+            assert not pending
+            episodes, summary = await query_task
+            assert episodes == [summarized_episode]
+            assert summary == "summary:x"
+            assert await write_task is True
+        finally:
+            finish_summary.set()
+            if write_task is not None and not write_task.done():
+                write_task.cancel()
+                await asyncio.gather(write_task, return_exceptions=True)
+            if query_task is not None and not query_task.done():
+                query_task.cancel()
+                await asyncio.gather(query_task, return_exceptions=True)
+            await memory._consolidator.wait_until_done()
+
     @pytest.mark.asyncio
     async def test_summary_exceed_context_window(self, memory, mock_model):
         chars = string.digits
@@ -443,6 +511,28 @@ class TestSessionMemoryPublicAPI:
         await consolidator.wait_until_done()
 
         assert await consolidator.summary == "summary:0123456789"
+
+    @pytest.mark.asyncio
+    async def test_summary_persists_zero_last_seq(self, mock_model, mock_data_manager):
+        params = ShortTermMemoryConsolidator.Params(
+            summary_user_prompt="User prompt: {episodes} {summary} {max_length}",
+            summary_system_prompt="System Prompt",
+            max_summary_length_words=100,
+            session_key="test_session",
+            model=mock_model,
+            data_manager=mock_data_manager,
+        )
+        consolidator = ShortTermMemoryConsolidator(params)
+
+        await consolidator._create_summary(
+            "",
+            [
+                create_test_episode(content="first"),
+                create_test_episode(content="second"),
+            ],
+        )
+
+        assert mock_data_manager.data["test_session"][1:] == (0, 2)
 
     async def test_close(self, memory):
         """Test closing the memory."""
@@ -602,3 +692,25 @@ class TestSessionMemoryPublicAPI:
         )
         assert len(episodes) == 1
         assert episodes == [ep2]
+
+    async def test_datetime_metadata_filters_tag_naive_stored_values(self, memory):
+        """A naive stored datetime means UTC, like a filter's.
+
+        Filter values arrive UTC-aware from the filter language; a naive
+        stored value must be tagged before comparison, not compared raw
+        (which raises for ordering and is silently False for equality).
+        """
+        due = datetime.fromisoformat("2024-01-01T12:00:00")
+        episode = create_test_episode(content="a" * 6, filterable_metadata={"due": due})
+        await memory.add_episodes([episode])
+
+        for filter_str, expected in [
+            ("m.due > date('2024-01-01T00:00:00')", [episode]),
+            ("m.due < date('2024-01-01T00:00:00')", []),
+            ("m.due = date('2024-01-01T12:00:00')", [episode]),
+            ("m.due != date('2024-01-01T12:00:00')", []),
+        ]:
+            episodes, _ = await memory.get_short_term_memory_context(
+                "test", filters=parse_filter(filter_str)
+            )
+            assert episodes == expected, filter_str

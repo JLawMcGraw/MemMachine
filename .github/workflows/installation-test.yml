@@ -15,9 +15,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # ready_for_review is not a default type; it runs the checks a draft skipped.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 jobs:
   build:
+    # A draft pull request skips CI until it is marked ready for review;
+    # test-install needs this job, so it is skipped with it.
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/build-python.yml
     with:
       python-version: "3.12"
@@ -25,7 +30,7 @@ jobs:
   test-install:
     needs: build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -73,8 +78,11 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          whl_name=$(ls *server*.whl)
-          python -m pip install --find-links . "$whl_name"
+          # Install every locally built memmachine_* wheel by direct path so
+          # pip never resolves an internal package to an older stable release
+          # on PyPI (dev versions are excluded by default).
+          # Third-party deps still resolve normally via PyPI.
+          python -m pip install --find-links . memmachine_*.whl
 
       #
       # ─────────────────────────────────────
@@ -105,8 +113,8 @@ jobs:
         run: |
           set -eo pipefail
           export PYTHONUTF8=1
-          whl_name=$(ls *server*.whl)
-          python -m pip install --find-links . "$whl_name"
+          # See Linux step for rationale.
+          python -m pip install --find-links . memmachine_*.whl
 
       #
       # ─────────────────────────────────────
@@ -115,17 +123,25 @@ jobs:
       #
       - name: macOS - Install Ollama
         if: matrix.os == 'macos-latest' || matrix.os == 'macos-15-intel'
+        shell: bash
         run: |
-          brew install ollama
-          brew services start ollama
+          set -eo pipefail
+          # Homebrew no longer ships bottles for Intel macOS, so `brew install
+          # ollama` builds its toolchain (llvm, rust, go, ...) from source and
+          # exceeds the job timeout. Use Ollama's official universal build.
+          mkdir -p "$RUNNER_TEMP/ollama"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/ollama.tgz" \
+            https://github.com/ollama/ollama/releases/latest/download/ollama-darwin.tgz
+          tar -xzf "$RUNNER_TEMP/ollama.tgz" -C "$RUNNER_TEMP/ollama"
+          nohup "$RUNNER_TEMP/ollama/ollama" serve > "$RUNNER_TEMP/ollama-serve.log" 2>&1 &
 
       - name: macOS - Test installation
         if: matrix.os == 'macos-latest' || matrix.os == 'macos-15-intel'
         shell: bash
         run: |
           set -eo pipefail
-          whl_name=$(ls *server*.whl)
-          python -m pip install --find-links . "$whl_name"
+          # See Linux step for rationale.
+          python -m pip install --find-links . memmachine_*.whl
 
       #
       # ─────────────────────────────────────
@@ -174,8 +190,15 @@ jobs:
       - name: Run memmachine-configure
         shell: bash
         run: |
+          # Inputs (in order of wizard prompts):
+          #   y     → install Neo4j locally
+          #   (blank) → accept default vector store (sqlite_vector_store, since
+          #             qdrant-client extra is not installed in this CI job)
+          #   Ollama, qwen3:0.6b, (blank api key), base url, embedder model,
+          #   embedder dims, host, port → standard LM / embedder / server config
           memmachine-configure << EOF
           y
+
           Ollama
           qwen3:0.6b
 
@@ -206,6 +229,12 @@ jobs:
           fi
           echo "Neo4j is ready!"
 
+      - name: Prepare the configured stores
+        shell: bash
+        run: |
+          set -eo pipefail
+          memmachine-server prepare
+
       - name: Start memmachine-server
         shell: bash
         run: |
@@ -219,13 +248,13 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          HEALTH_URL="http://127.0.0.1:8080/api/v2/health"
+          LIVE_URL="http://127.0.0.1:8080/api/v2/live"
           READY_URL="http://127.0.0.1:8080/api/v2/projects/list"
-          echo "Checking server liveness at $HEALTH_URL..."
+          echo "Checking server liveness at $LIVE_URL..."
 
           # Stage 1: Wait for process liveness (up to 300 seconds)
           count=0
-          until curl -sSf "$HEALTH_URL" > /dev/null || [ $count -eq 60 ]; do
+          until curl -sSf "$LIVE_URL" > /dev/null || [ $count -eq 60 ]; do
             echo "Waiting for memmachine-server process ($((count * 5))/300s)..."
             sleep 5
             count=$((count + 1))
@@ -241,7 +270,9 @@ jobs:
 
           # Stage 2: Verify application readiness
           echo "Verifying application readiness at $READY_URL..."
-          if ! curl -sSf -X POST "$READY_URL" > /dev/null; then
+          if ! curl -sSf -X POST "$READY_URL" \
+            -H "Content-Type: application/json" \
+            -d '{"org_id":"readiness-check"}' > /dev/null; then
             echo "Server is alive but application readiness check failed!"
             echo "===== Server Logs ====="
             cat server-out.log || echo "Could not read server-out.log"

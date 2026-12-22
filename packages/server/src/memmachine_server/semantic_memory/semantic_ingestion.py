@@ -3,17 +3,20 @@
 import asyncio
 import itertools
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from itertools import chain
+from uuid import UUID
 
 import numpy as np
 from pydantic import BaseModel, Field, InstanceOf, TypeAdapter
 
 from memmachine_server.common.embedder import Embedder
-from memmachine_server.common.episode_store import Episode, EpisodeIdT, EpisodeStorage
+from memmachine_server.common.episode_store import Episode, EpisodeStorage
 from memmachine_server.common.filter.filter_parser import And, Comparison
+from memmachine_server.common.language_model import LanguageModel
 from memmachine_server.semantic_memory.semantic_llm import (
     LLMReducedFeature,
+    SemanticConsolidateMemoryRes,
     llm_consolidate_features,
     llm_feature_update,
 )
@@ -29,6 +32,17 @@ from memmachine_server.semantic_memory.semantic_model import (
 from memmachine_server.semantic_memory.storage.storage_base import SemanticStorage
 
 logger = logging.getLogger(__name__)
+
+_MAX_CONSOLIDATION_ATTEMPTS = 2
+
+
+class _ConsolidationContextLengthError(Exception):
+    """Signals that consolidation must be skipped due to a context-length error.
+
+    Caught inside the ingestion service to distinguish the graceful-skip path
+    from genuine consolidation failure, so that `debug_fail_loudly` does not
+    raise for scenarios the feature-update path already handles silently.
+    """
 
 
 def _is_context_length_exceeded_error(error: Exception) -> bool:
@@ -65,9 +79,17 @@ class IngestionService:
 
         semantic_storage: InstanceOf[SemanticStorage]
         history_store: InstanceOf[EpisodeStorage]
+        is_episode_live: Callable[[Episode], Awaitable[bool]] = Field(
+            description=(
+                "Whether an episode is still live, rather than deleted while it "
+                "remains stored. The history of an episode it reports as not live "
+                "is deleted, and no features are extracted from the episode."
+            ),
+        )
         resource_retriever: ResourceRetrieverT
         consolidated_threshold: int = 20
         debug_fail_loudly: bool = False
+        missing_episode_grace_period_sec: float = Field(default=30.0, ge=0)
         max_features_per_update: int = Field(
             50,
             description=(
@@ -82,9 +104,11 @@ class IngestionService:
         """Initialize the ingestion service with storage backends and helpers."""
         self._semantic_storage = params.semantic_storage
         self._history_store = params.history_store
+        self._is_episode_live = params.is_episode_live
         self._resource_retriever = params.resource_retriever
         self._consolidation_threshold = params.consolidated_threshold
         self._debug_fail_loudly = params.debug_fail_loudly
+        self._missing_episode_grace_period_sec = params.missing_episode_grace_period_sec
         self._max_features_per_update = params.max_features_per_update
 
     async def process_set_ids(self, set_ids: list[SetIdT]) -> None:
@@ -117,7 +141,6 @@ class IngestionService:
                 is_ingested=False,
             )
         ]
-
         if len(resources.semantic_categories) == 0:
             logger.debug(
                 "No semantic categories configured for set %s, skipping ingestion",
@@ -137,34 +160,69 @@ class IngestionService:
                 h_id: tg.create_task(self._history_store.get_episode(h_id))
                 for h_id in history_ids
             }
+        episodes = {h_id: task.result() for h_id, task in tasks.items()}
+
+        # A deleted episode stays deleted, so its history is deleted at once,
+        # without the grace period a missing episode gets.
+        not_live_h_ids = await self._not_live(episodes)
+        if not_live_h_ids:
+            await self._semantic_storage.delete_history(history_ids=not_live_h_ids)
 
         raw_messages = [
-            r for h_id in history_ids if (r := tasks[h_id].result()) is not None
+            episode
+            for h_id in history_ids
+            if h_id not in not_live_h_ids and (episode := episodes[h_id]) is not None
         ]
-        none_h_ids = [h_id for h_id, task in tasks.items() if task.result() is None]
+        none_h_ids = [h_id for h_id in history_ids if episodes[h_id] is None]
 
         if len(none_h_ids) != 0:
-            logger.warning(
-                "Failed to retrieve messages. Invalid episode_ids exist for set_id %s; delisting the following messages as recovery: %s",
-                set_id,
-                none_h_ids,
+            registration_times = (
+                await self._semantic_storage.get_history_registration_times(
+                    set_id, none_h_ids
+                )
             )
-            if self._debug_fail_loudly:
+            now = await self._semantic_storage.get_storage_time()
+            expired_h_ids = []
+            deferred_h_ids = []
+            for history_id in none_h_ids:
+                registered_at = registration_times.get(history_id)
+                if registered_at is None:
+                    # Another worker may have deleted the history row.
+                    continue
+                if (
+                    now - registered_at
+                ).total_seconds() >= self._missing_episode_grace_period_sec:
+                    expired_h_ids.append(history_id)
+                else:
+                    deferred_h_ids.append(history_id)
+
+            if self._debug_fail_loudly and expired_h_ids:
                 raise ValueError(
-                    f"Failed to retrieve messages for set_id {set_id} due to invalid episode_ids: {none_h_ids}"
+                    f"Failed to retrieve messages for set_id {set_id} due to invalid episode_ids: {expired_h_ids}"
                 )
 
-            try:
-                await self._semantic_storage.delete_history(
-                    history_ids=none_h_ids,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to delete messages with invalid episode_ids for set_id %s",
+            if deferred_h_ids:
+                logger.warning(
+                    "Failed to retrieve messages for set_id %s; retaining recently missing episode_ids for retry: %s",
                     set_id,
+                    deferred_h_ids,
                 )
-                if self._debug_fail_loudly:
-                    raise
+
+            if expired_h_ids:
+                logger.warning(
+                    "Failed to retrieve messages. Invalid episode_ids exist for set_id %s; delisting the following messages as recovery: %s",
+                    set_id,
+                    expired_h_ids,
+                )
+                try:
+                    await self._semantic_storage.delete_history(
+                        history_ids=expired_h_ids,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to delete messages with invalid episode_ids for set_id %s",
+                        set_id,
+                    )
 
         messages = TypeAdapter(list[Episode]).validate_python(raw_messages)
 
@@ -174,15 +232,6 @@ class IngestionService:
             semantic_category: InstanceOf[SemanticCategory],
         ) -> None:
             for message in messages:
-                if message.uid is None:
-                    logger.error(
-                        "Message ID is None for message %s", message.model_dump()
-                    )
-
-                    raise ValueError(
-                        f"Message ID is None for message {message.model_dump()}"
-                    )
-
                 filter_expr = And(
                     left=Comparison(field="set_id", op="=", value=set_id),
                     right=Comparison(
@@ -236,7 +285,7 @@ class IngestionService:
 
                 mark_messages.append(message.uid)
 
-        mark_messages: list[EpisodeIdT] = []
+        mark_messages: list[UUID] = []
         semantic_category_runners = []
         for t in resources.semantic_categories:
             task = process_semantic_type(t)
@@ -264,13 +313,25 @@ class IngestionService:
             resources=resources,
         )
 
+    async def _not_live(self, episodes: dict[UUID, Episode | None]) -> list[UUID]:
+        """Return the history ids of the loaded episodes that are not live."""
+        loaded = [
+            (h_id, episode) for h_id, episode in episodes.items() if episode is not None
+        ]
+        live = await asyncio.gather(
+            *(self._is_episode_live(episode) for _, episode in loaded)
+        )
+        return [
+            h_id for (h_id, _), is_live in zip(loaded, live, strict=True) if not is_live
+        ]
+
     async def _apply_commands(
         self,
         *,
         commands: list[SemanticCommand],
         set_id: SetIdT,
         category_name: str,
-        citation_id: EpisodeIdT | None,
+        citation_id: UUID | None,
         embedder: InstanceOf[Embedder],
     ) -> None:
         for command in commands:
@@ -370,6 +431,67 @@ class IngestionService:
 
         await asyncio.gather(*category_tasks)
 
+    async def _try_consolidate(
+        self,
+        *,
+        set_id: str,
+        features: list[SemanticFeature],
+        model: LanguageModel,
+        consolidation_prompt: str,
+    ) -> SemanticConsolidateMemoryRes | None:
+        """Call llm_consolidate_features with retry on transient failures.
+
+        Retries on parse/validation exceptions and on ``None`` returns (which
+        indicate a structured-output parse failure upstream). A context-length
+        exception is raised as :class:`_ConsolidationContextLengthError` so
+        the caller can skip the group without tripping ``debug_fail_loudly``.
+        Returns ``None`` once retries are exhausted, raising instead when
+        ``self._debug_fail_loudly`` is True and the last failure was not a
+        context-length error.
+        """
+        for attempt in range(1, _MAX_CONSOLIDATION_ATTEMPTS + 1):
+            try:
+                result = await llm_consolidate_features(
+                    features=features,
+                    model=model,
+                    consolidate_prompt=consolidation_prompt,
+                )
+            except Exception as err:
+                if _is_context_length_exceeded_error(err):
+                    logger.warning(
+                        "Skipping consolidation for set %s due to non-retryable context length error",
+                        set_id,
+                    )
+                    raise _ConsolidationContextLengthError from err
+                if attempt < _MAX_CONSOLIDATION_ATTEMPTS:
+                    logger.warning(
+                        "Consolidation raised %s on attempt %d/%d for set %s, retrying",
+                        type(err).__name__,
+                        attempt,
+                        _MAX_CONSOLIDATION_ATTEMPTS,
+                        set_id,
+                    )
+                    continue
+                logger.exception(
+                    "Failed to consolidate features while calling LLM for set %s on attempt %d/%d",
+                    set_id,
+                    attempt,
+                    _MAX_CONSOLIDATION_ATTEMPTS,
+                )
+                if self._debug_fail_loudly:
+                    raise
+                return None
+            if result is not None:
+                return result
+            if attempt < _MAX_CONSOLIDATION_ATTEMPTS:
+                logger.warning(
+                    "Consolidation returned None on attempt %d/%d for set %s, retrying",
+                    attempt,
+                    _MAX_CONSOLIDATION_ATTEMPTS,
+                    set_id,
+                )
+        return None
+
     async def _deduplicate_features(
         self,
         *,
@@ -379,19 +501,20 @@ class IngestionService:
         resources: InstanceOf[Resources],
     ) -> None:
         try:
-            consolidate_resp = await llm_consolidate_features(
+            consolidate_resp = await self._try_consolidate(
+                set_id=set_id,
                 features=list(memories),
                 model=resources.language_model,
-                consolidate_prompt=semantic_category.prompt.consolidation_prompt,
+                consolidation_prompt=semantic_category.prompt.consolidation_prompt,
             )
-        except (ValueError, TypeError):
-            logger.exception("Failed to update features while calling LLM")
-            if self._debug_fail_loudly:
-                raise
+        except _ConsolidationContextLengthError:
             return
 
         if consolidate_resp is None or consolidate_resp.keep_memories is None:
-            logger.warning("Failed to consolidate features")
+            logger.warning(
+                "Failed to consolidate features after %d attempts",
+                _MAX_CONSOLIDATION_ATTEMPTS,
+            )
             if self._debug_fail_loudly:
                 raise ValueError("Failed to consolidate features")
             return
@@ -406,14 +529,14 @@ class IngestionService:
             [m.metadata.id for m in memories_to_delete if m.metadata.id is not None],
         )
 
-        merged_citations: chain[EpisodeIdT] = itertools.chain.from_iterable(
+        merged_citations: chain[UUID] = itertools.chain.from_iterable(
             [
                 m.metadata.citations
                 for m in memories_to_delete
                 if m.metadata.citations is not None
             ],
         )
-        citation_ids = TypeAdapter(list[EpisodeIdT]).validate_python(
+        citation_ids = TypeAdapter(list[UUID]).validate_python(
             list(set(merged_citations)),
         )
 

@@ -4,6 +4,7 @@ config.yml
 cfg.yml
 sqlitetest.db
 bar_assistant.db
+/evaluation/data/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

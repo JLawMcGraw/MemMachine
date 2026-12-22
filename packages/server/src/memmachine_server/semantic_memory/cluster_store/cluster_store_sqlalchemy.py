@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import DateTime, Integer, String, delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql.sqltypes import JSON
 
+from memmachine_server.common.sql import write_session
+from memmachine_server.common.utils import ensure_tz_aware
 from memmachine_server.semantic_memory.cluster_manager import (
     ClusterInfo,
     ClusterSplitRecord,
@@ -96,18 +99,20 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
     def _create_session(self) -> AsyncSession:
         return self._session_factory()
 
-    async def startup(self) -> None:
+    async def prepare(self) -> None:
         async with self._engine.begin() as conn:
             await conn.run_sync(BaseClusterStore.metadata.create_all)
 
+    async def startup(self) -> None:
+        pass
+
     async def delete_all(self) -> None:
-        async with self._create_session() as session:
+        async with write_session(self._session_factory) as session:
             await session.execute(delete(ClusterEventRow))
             await session.execute(delete(ClusterRow))
             await session.execute(delete(ClusterStateRow))
             await session.execute(delete(ClusterPendingRow))
             await session.execute(delete(ClusterSplitRow))
-            await session.commit()
 
     async def get_state(self, *, set_id: SetIdT) -> ClusterState | None:
         set_key = str(set_id)
@@ -149,15 +154,15 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
             row.cluster_id: ClusterInfo(
                 centroid=list(row.centroid),
                 count=row.count,
-                last_ts=self._normalize_timestamp(row.last_ts),
+                last_ts=ensure_tz_aware(row.last_ts),
             )
             for row in cluster_rows
         }
-        event_to_cluster = {row.event_id: row.cluster_id for row in event_rows}
-        pending_events: dict[str, dict[str, datetime]] = {}
+        event_to_cluster = {UUID(row.event_id): row.cluster_id for row in event_rows}
+        pending_events: dict[str, dict[UUID, datetime]] = {}
         for row in pending_rows:
-            pending_events.setdefault(row.cluster_id, {})[row.event_id] = (
-                self._normalize_timestamp(row.created_at)
+            pending_events.setdefault(row.cluster_id, {})[UUID(row.event_id)] = (
+                ensure_tz_aware(row.created_at)
             )
         next_cluster_id = state_row.next_cluster_id if state_row is not None else 0
         split_records = {
@@ -179,7 +184,7 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
 
     async def save_state(self, *, set_id: SetIdT, state: ClusterState) -> None:
         set_key = str(set_id)
-        async with self._create_session() as session:
+        async with write_session(self._session_factory) as session:
             await session.execute(
                 delete(ClusterEventRow).where(ClusterEventRow.set_id == set_key)
             )
@@ -211,7 +216,7 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
                             cluster_id=cluster_id,
                             centroid=list(info.centroid),
                             count=info.count,
-                            last_ts=info.last_ts,
+                            last_ts=ensure_tz_aware(info.last_ts).astimezone(UTC),
                         )
                         for cluster_id, info in state.clusters.items()
                     ]
@@ -222,7 +227,7 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
                     [
                         ClusterEventRow(
                             set_id=set_key,
-                            event_id=event_id,
+                            event_id=str(event_id),
                             cluster_id=cluster_id,
                         )
                         for event_id, cluster_id in state.event_to_cluster.items()
@@ -235,8 +240,8 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
                         ClusterPendingRow(
                             set_id=set_key,
                             cluster_id=cluster_id,
-                            event_id=event_id,
-                            created_at=created_at,
+                            event_id=str(event_id),
+                            created_at=ensure_tz_aware(created_at).astimezone(UTC),
                         )
                         for cluster_id, events in state.pending_events.items()
                         for event_id, created_at in events.items()
@@ -256,11 +261,9 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
                     ]
                 )
 
-            await session.commit()
-
     async def delete_state(self, *, set_id: SetIdT) -> None:
         set_key = str(set_id)
-        async with self._create_session() as session:
+        async with write_session(self._session_factory) as session:
             await session.execute(
                 delete(ClusterEventRow).where(ClusterEventRow.set_id == set_key)
             )
@@ -276,10 +279,3 @@ class ClusterStateStorageSqlAlchemy(ClusterStateStorage):
             await session.execute(
                 delete(ClusterSplitRow).where(ClusterSplitRow.set_id == set_key)
             )
-            await session.commit()
-
-    @staticmethod
-    def _normalize_timestamp(value: datetime) -> datetime:
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value

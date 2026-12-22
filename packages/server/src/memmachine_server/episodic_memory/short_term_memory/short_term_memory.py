@@ -9,12 +9,12 @@ are summarized asynchronously to maintain context over a longer conversation.
 """
 
 import asyncio
-import contextlib
 import logging
 import string
 from collections import deque
 from datetime import datetime
 from typing import Self
+from uuid import UUID
 
 from pydantic import BaseModel, Field, InstanceOf, field_validator
 
@@ -41,6 +41,7 @@ from memmachine_server.common.language_model import LanguageModel
 from memmachine_server.common.session_manager.session_data_manager import (
     SessionDataManager,
 )
+from memmachine_server.common.utils import ensure_tz_aware
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +158,6 @@ class ShortTermMemory:
     async def create(cls, params: ShortTermMemoryParams) -> Self:
         """Create a new ShortTermMemory instance."""
         if params.data_manager is not None:
-            with contextlib.suppress(ValueError):
-                await params.data_manager.create_tables()
             try:
                 (
                     summary,
@@ -263,7 +262,7 @@ class ShortTermMemory:
         async with self._lock.write_lock():
             await self._do_reset()
 
-    async def delete_episode(self, uid: str) -> bool:
+    async def delete_episode(self, uid: UUID) -> bool:
         """Delete one episode by UID."""
         async with self._lock.write_lock():
             for index, episode in enumerate(self._memory):
@@ -366,6 +365,14 @@ class ShortTermMemory:
         expected: PropertyValue,
     ) -> bool:
         """Compare a resolved value against an expected value using the given operator."""
+        # Filter values are UTC-aware instants by the filter language's
+        # contract; stored metadata is user data kept as supplied, so a
+        # naive stored datetime is tagged as UTC here (the codebase-wide
+        # rule) rather than rewritten on write. Compared raw, equality
+        # is silently False and ordering raises.
+        if isinstance(value, datetime) and isinstance(expected, datetime):
+            value = ensure_tz_aware(value)
+            expected = ensure_tz_aware(expected)
         if op == "=":
             return value == expected
         if op == "!=":
@@ -412,7 +419,8 @@ class ShortTermMemory:
             if self._closed:
                 raise ShortTermMemoryClosedError(self._session_key)
             await self._consolidator.wait_until_done()
-            length = await self.get_summary_length()
+            summary = await self._consolidator.summary
+            length = len(summary)
             episodes: deque[Episode] = deque()
 
             for e in reversed(self._memory):
@@ -429,7 +437,7 @@ class ShortTermMemory:
                     break
                 episodes.appendleft(e)
                 length += msg_len
-            return list(episodes), await self.get_summary()
+            return list(episodes), summary
 
     @staticmethod
     def _compute_episode_length(episode: Episode) -> int:
@@ -631,7 +639,7 @@ class ShortTermMemoryConsolidator:
                 await self._data_manager.save_short_term_memory(
                     self._session_key,
                     new_summary,
-                    episodes[-1].sequence_num,
+                    0,
                     len(episodes),
                 )
         except (ExternalServiceAPIError, ValueError, RuntimeError) as e:

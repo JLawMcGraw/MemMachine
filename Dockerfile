@@ -1,15 +1,13 @@
 #
 # Stage 1: Builder
-# NOTE: This Dockerfile is designed to be built from AlcheMix docker-compose
-# with context: ../.. (parent of both alchemix/ and memmachine/ repos)
 #
 FROM python:3.12-slim-trixie AS builder
 
 # Update OS and Python/PIP Packages
-# Install curl and gettext (for envsubst)
+# Install curl
 RUN apt-get update && \
     apt-get upgrade -y && \
-    apt-get install -y curl gettext-base && \
+    apt-get install -y curl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -20,41 +18,25 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 WORKDIR /app
 
-# Copy dependency files (paths relative to build context: parent of both repos)
-# Upstream restructured src/memmachine -> packages/server/src/memmachine_server,
-# so only pyproject.toml, uv.lock, packages/, and README.md are needed for dep resolution.
-COPY memmachine/pyproject.toml memmachine/uv.lock ./
-COPY memmachine/packages/ packages/
-COPY memmachine/README.md README.md
+# Copy dependency files
+COPY pyproject.toml uv.lock ./
 
-# Determine whether to include GPU dependencies
-ARG GPU="false"
 ARG SCM_VERSION="0.0.0"
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${SCM_VERSION}
 
-# Install dependencies into a virtual environment, but NOT the project itself
+# Install dependencies into a virtual environment, but NOT the project itself.
+# Every extra is installed except those for single-user setups: gpu (local
+# models), and sqlite-vec and hnswlib (vector search for the SQLite vector
+# stores).
 RUN --mount=type=cache,target=/root/.cache/uv \
-    if [ "$GPU" = "true" ]; then \
-        uv sync --frozen --package memmachine-server --no-install-workspace --no-editable --no-dev --extra gpu; \
-    else \
-        uv sync --frozen --package memmachine-server --no-install-workspace --no-editable --no-dev; \
-    fi
+    uv sync --frozen --package memmachine-server --no-install-workspace --no-editable --no-dev --all-extras --no-extra gpu --no-extra sqlite-vec --no-extra hnswlib
 
-# Copy the full application source code
-COPY memmachine/ /app/
-
-# Copy the Docker-specific config template and entrypoint from AlcheMix
-COPY alchemix/docker/memmachine/config.yaml.template /app/config.yaml.template
-COPY alchemix/docker/memmachine/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+# Copy the application source code
+COPY . /app
 
 # Install the project itself from the local source
 RUN --mount=type=cache,target=/root/.cache/uv \
-    if [ "$GPU" = "true" ]; then \
-        uv sync --frozen --package memmachine-server --no-editable --no-dev --extra gpu; \
-    else \
-        uv sync --frozen --package memmachine-server --no-editable --no-dev; \
-    fi
+    uv sync --frozen --package memmachine-server --no-editable --no-dev --all-extras --no-extra gpu --no-extra sqlite-vec --no-extra hnswlib
 
 #
 # Stage 2: Final
@@ -62,10 +44,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.12-slim-trixie AS final
 
 # Update OS and Python/PIP Packages
-# Install curl and gettext (for envsubst)
+# Install curl
 RUN apt-get update && \
     apt-get upgrade -y && \
-    apt-get install -y curl gettext-base && \
+    apt-get install -y curl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -75,10 +57,6 @@ WORKDIR /app
 
 # Copy the environment from the builder stage
 COPY --from=builder /app/.venv /app/.venv
-
-# Copy the config template and entrypoint from the builder stage
-COPY --from=builder /app/config.yaml.template /app/config.yaml.template
-COPY --from=builder /app/entrypoint.sh /app/entrypoint.sh
 
 # Set the PATH to include the virtual environment's bin directory
 ENV PATH="/app/.venv/bin:$PATH"
@@ -92,5 +70,4 @@ RUN python -c "import nltk, sys; \
 ENV HOST=0.0.0.0
 
 EXPOSE 8080
-ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["memmachine-server"]
+CMD ["sh", "-c", "memmachine-server"]

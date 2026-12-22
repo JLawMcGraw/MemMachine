@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MemMachine API",
-    "version": "0.3.4",
+    "version": "0.3.10",
     "description": "Architectural Memory Systems for AI Agents. Specialized in episodic and semantic memory management with strict namespace isolation."
   },
   "servers": [
@@ -697,7 +697,7 @@
           "Memories"
         ],
         "summary": "List Memories",
-        "description": "List memories within a project.\n\n    System returns a paginated list of memories stored in the project.\n    The page_size and page_num fields control pagination.\n\n    The filter field allows for filtering based on metadata key-value pairs.\n    The set_metadata field scopes semantic memories to matching semantic sets.\n    The type field allows specifying which memory type to list.",
+        "description": "List memories within a project.\n\n    System returns a paginated list of memories stored in the project.\n    The page_size and page_num fields control pagination.\n\n    The filter field accepts the structured filter expression language.\n    User-defined metadata keys must be referenced with the `m.` or `metadata.` prefix\n    (for example, `m.source = \"chat_v3\"`). Unknown or unsupported fields are rejected\n    instead of being ignored.\n    The set_metadata field scopes semantic memories to matching semantic sets.\n    The type field allows specifying which memory type to list.",
         "operationId": "list_memories",
         "requestBody": {
           "content": {
@@ -739,7 +739,7 @@
           "Memories"
         ],
         "summary": "Search Memories",
-        "description": "Search memories within a project.\n\n    System returns the top K relevant memories matching the natural language query.\n    The result is sorted by timestamp to help with context.\n\n    The filter field allows for filtering based on metadata key-value pairs.\n    The set_metadata field scopes semantic memories to matching semantic sets.\n    The types field allows specifying which memory types to include in the search.",
+        "description": "Search memories within a project.\n\n    System returns the top K relevant memories matching the natural language query.\n    The result is sorted by timestamp to help with context.\n\n    The filter field accepts the structured filter expression language.\n    User-defined metadata keys must be referenced with the `m.` or `metadata.` prefix\n    (for example, `m.source = \"chat_v3\"`). Unknown or unsupported fields are rejected\n    instead of being ignored.\n    The set_metadata field scopes semantic memories to matching semantic sets.\n    The types field allows specifying which memory types to include in the search.",
         "operationId": "search_memories",
         "requestBody": {
           "content": {
@@ -816,7 +816,7 @@
           "Projects"
         ],
         "summary": "Create Project",
-        "description": "Create a new project.\n\n    This endpoint creates a project under the specified organization using the\n    provided identifiers and configuration. Both `org_id` and `project_id`\n    follow the rules: no slashes; only letters, numbers, underscores,\n    hyphens, colon, and Unicode characters.\n\n    Each project acts as an isolated memory namespace. All memories (episodes)\n    inserted into a project belong exclusively to that project. Queries,\n    listings, and any background operations such as memory summarization or\n    knowledge extraction only access data within the same project. No\n    cross-project memory access is allowed.\n\n    If a project with the same ID already exists within the organization,\n    the request will fail with an error.\n\n    Returns the fully resolved project record, including configuration defaults\n    applied by the system.",
+        "description": "Create a new project.\n\n    This endpoint creates a project under the specified organization using the\n    provided identifiers and configuration. Both `org_id` and `project_id`\n    follow the rules: no slashes; only letters, numbers, underscores,\n    hyphens, colon, and Unicode characters.\n\n    Each project acts as an isolated memory namespace. All memories (episodes)\n    inserted into a project belong exclusively to that project. Queries,\n    listings, and any background operations such as memory summarization or\n    knowledge extraction only access data within the same project. No\n    cross-project memory access is allowed.\n\n    If a project with the same ID already exists within the organization\n    with the same configuration, the request succeeds and returns the\n    existing project, with its stored description; the requested description\n    is not applied. If the existing project's configuration differs, or its\n    creation has not completed, the request fails with 409.\n\n    Returns the fully resolved project record, including configuration defaults\n    applied by the system.",
         "operationId": "create_project",
         "requestBody": {
           "content": {
@@ -944,7 +944,7 @@
           "Projects"
         ],
         "summary": "Get Project",
-        "description": "Retrieve a project.\n\n    Returns the project identified by `org_id` and `project_id`, following\n    the same rules as project creation.\n\n    Each project acts as an isolated memory namespace. Queries and operations\n    only access memories (episodes) stored within this project. No data from\n    other projects is visible or included in any background processing, such as\n    memory summarization or knowledge extraction.\n\n    The response includes the project's description and effective configuration.\n    If the project does not exist, a not-found error is returned.",
+        "description": "Retrieve a project.\n\n    Returns the project identified by `org_id` and `project_id`, following\n    the same rules as project creation.\n\n    Each project acts as an isolated memory namespace. Queries and operations\n    only access memories (episodes) stored within this project. No data from\n    other projects is visible or included in any background processing, such as\n    memory summarization or knowledge extraction.\n\n    The response includes the project's description and effective configuration,\n    and whether the project is live. A project whose creation has not completed\n    is returned with `live` false, with the description and configuration its\n    creation has recorded, or empty ones if it has recorded none yet. If the\n    project does not exist, a not-found error is returned.",
         "operationId": "get_project",
         "requestBody": {
           "content": {
@@ -986,8 +986,18 @@
           "Projects"
         ],
         "summary": "List Projects",
-        "description": "List all projects.\n\n    Returns a list of all projects accessible within the system. Each entry\n    contains the project's organization ID and project ID. Identifiers follow\n    the standard rules: no slashes; only letters, numbers, underscores,\n    hyphens, colon, and Unicode characters.\n\n    Projects are isolated memory namespaces. Memories (episodes) belong\n    exclusively to their project. All project operations, including queries and\n    any background processes (e.g., memory summarization or knowledge\n    extraction), only operate within the project's own data. No cross-project\n    access is allowed.",
+        "description": "List projects in the specified organization.\n\n    Requires `org_id` in the request body. Returns only projects belonging to\n    that organization, each with its `org_id`, `project_id`, and `live`.\n    Identifiers follow the standard rules: no slashes; only letters, numbers,\n    underscores, hyphens, colon, and Unicode characters.\n\n    Projects are isolated memory namespaces. Memories (episodes) belong\n    exclusively to their project. All project operations, including queries and\n    any background processes (e.g., memory summarization or knowledge\n    extraction), only operate within the project's own data. No cross-project\n    access is allowed.",
         "operationId": "list_projects",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListProjectsSpec"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -995,13 +1005,20 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "additionalProperties": {
-                      "type": "string"
-                    },
-                    "type": "object"
+                    "$ref": "#/components/schemas/ListedProject"
                   },
                   "type": "array",
                   "title": "Response List Projects Api V2 Projects List Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -2208,7 +2225,8 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 "type": "array"
               },
@@ -2340,6 +2358,7 @@
         "properties": {
           "uid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uid",
             "description": "The unique identifier of the memory message."
           }
@@ -2913,18 +2932,26 @@
             ]
           },
           "episodic_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Episodic Id",
             "description": "\n    The unique ID of the specific episodic memory.\n    ",
-            "default": "",
             "examples": [
-              "123",
-              "345"
+              "550e8400-e29b-41d4-a716-446655440001",
+              "550e8400-e29b-41d4-a716-446655440002"
             ]
           },
           "episodic_ids": {
             "items": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             },
             "type": "array",
             "title": "Episodic Ids",
@@ -2932,11 +2959,11 @@
             "default": [],
             "examples": [
               [
-                "123",
-                "345"
+                "550e8400-e29b-41d4-a716-446655440001",
+                "550e8400-e29b-41d4-a716-446655440002"
               ],
               [
-                "23"
+                "550e8400-e29b-41d4-a716-446655440003"
               ]
             ]
           }
@@ -3206,6 +3233,7 @@
         "properties": {
           "uid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uid",
             "description": "Unique identifier for the episode."
           },
@@ -3246,12 +3274,6 @@
             ],
             "title": "Produced For Id",
             "description": "Identifier of the intended recipient of the episode."
-          },
-          "sequence_num": {
-            "type": "integer",
-            "title": "Sequence Num",
-            "description": "Sequence number within the session.",
-            "default": 0
           },
           "episode_type": {
             "$ref": "#/components/schemas/EpisodeType",
@@ -3409,6 +3431,7 @@
           },
           "uid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uid",
             "description": "Unique identifier for the episode."
           },
@@ -3960,7 +3983,7 @@
           "filter": {
             "type": "string",
             "title": "Filter",
-            "description": "\n    An optional string filter applied to the memory metadata. This uses a\n    simple query language (e.g., 'metadata.user_id=123') for exact matches.\n    Multiple conditions can be combined using AND operators.  The metadata\n    fields are prefixed with 'metadata.' to distinguish them from other fields.\n    ",
+            "description": "\n    An optional string filter applied to the memory metadata. This uses a\n    simple query language (e.g., 'metadata.user_id=123') for exact matches.\n    Multiple conditions can be combined using AND operators.  The metadata\n    fields are prefixed with 'metadata.' to distinguish them from other fields.\n    A datetime field such as 'created_at' compares only with a date() literal\n    (e.g., \"created_at > date('2026-01-01T00:00:00Z')\"); a quoted string or a\n    number there is rejected as an invalid argument. A text field such as\n    'producer_id' compares only with a quoted string\n    (e.g., \"producer_id = '123'\"); a number there is rejected the same way.\n    ",
             "default": "",
             "examples": [
               "metadata.user_id=123 AND metadata.session_id=abc"
@@ -4000,6 +4023,25 @@
         "type": "object",
         "title": "ListMemoriesSpec",
         "description": "Specification model for listing memories."
+      },
+      "ListProjectsSpec": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "description": "\n    The unique identifier of the organization.\n\n    - Must not contain slashes (`/`).\n    - Must contain only letters, numbers, underscores, hyphens, colon, and Unicode\n      characters (e.g., Chinese/Japanese/Korean). No slashes or other symbols\n      are allowed.\n\n    This value determines the namespace the project belongs to.\n    ",
+            "examples": [
+              "MemVerge",
+              "AI_Labs"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id"
+        ],
+        "title": "ListProjectsSpec",
+        "description": "Organization whose projects should be listed."
       },
       "ListResult": {
         "properties": {
@@ -4223,6 +4265,33 @@
         "title": "ListSemanticSetTypesSpec",
         "description": "Specification model for listing semantic set types."
       },
+      "ListedProject": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "description": "\n    The unique identifier of the organization this project belongs to.\n\n    Returned exactly as stored by the system.\n    "
+          },
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "description": "\n    The identifier of the project.\n\n    This value uniquely identifies the project within the organization.\n    "
+          },
+          "live": {
+            "type": "boolean",
+            "title": "Live",
+            "description": "\n    Whether the project's creation had completed when the project was read.\n\n    A project that is not live is pending, and `projects/delete` deletes it.\n    "
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "project_id",
+          "live"
+        ],
+        "title": "ListedProject",
+        "description": "A project, as it was when it was listed."
+      },
       "LongTermMemoryConfigEntry": {
         "properties": {
           "enabled": {
@@ -4240,6 +4309,22 @@
       },
       "LongTermMemoryConfigResponse": {
         "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "declarative",
+                  "event"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend",
+            "description": "Long-term memory backend. None means the writer predates the discriminator and is treated as 'declarative'."
+          },
           "embedder": {
             "anyOf": [
               {
@@ -4275,6 +4360,30 @@
             ],
             "title": "Vector Graph Store",
             "description": "\n    ID of the vector graph store (database) for storing long-term memories."
+          },
+          "vector_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Store",
+            "description": "VectorStore resource id (event backend only)"
+          },
+          "segment_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Store",
+            "description": "SQL engine resource id backing the segment store (event backend only)"
           },
           "enabled": {
             "type": "boolean",
@@ -4324,7 +4433,7 @@
             },
             "type": "object",
             "title": "Metadata",
-            "description": "\n    Additional metadata associated with the message, represented as key-value\n    pairs. Optional; defaults to an empty object.\n    Retrieval operations may utilize this metadata for filtering.\n    Use 'metadata.{key}' to filter based on specific metadata keys.\n    "
+            "description": "\n    Additional metadata associated with the message, represented as key-value\n    pairs. Optional; defaults to an empty object.\n    Each key is lowercase letters, digits, and underscores, at most 32 bytes,\n    outside the reserved prefix `memmachine_`; a request with another key is\n    refused with 422.\n    Retrieval operations may utilize this metadata for filtering.\n    Use 'metadata.{key}' to filter based on specific metadata keys.\n    "
           },
           "episode_type": {
             "anyOf": [
@@ -4360,7 +4469,8 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 "type": "array"
               },
@@ -4403,6 +4513,22 @@
       },
       "ProjectConfig": {
         "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "declarative",
+                  "event"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend",
+            "description": "Long-term memory backend. New projects should set 'event'."
+          },
           "reranker": {
             "type": "string",
             "title": "Reranker",
@@ -4416,17 +4542,23 @@
           "embedder": {
             "type": "string",
             "title": "Embedder",
-            "description": "\n    The name of the embedder model to use for this project.\n\n    - Must refer to an embedder model defined in the system configuration.\n    - If set to an empty string (default), the globally configured embedder will\n      be used.\n\n    Embedders generate vector embeddings for text to support semantic search and\n    similarity operations.\n    ",
+            "description": "\n    The name of the embedder model to use for this project.\n\n    - Must refer to an embedder model defined in the system configuration.\n    - If set to an empty string (default), the globally configured embedder will\n      be used.\n    - Applies to the declarative backend only: an event-backed project uses the\n      embedder the server configures for event memory.\n\n    Embedders generate vector embeddings for text to support semantic search and\n    similarity operations.\n    ",
             "default": "",
             "examples": [
               "bge-base-en",
               "my-embedder"
             ]
+          },
+          "vector_graph_store": {
+            "type": "string",
+            "title": "Vector Graph Store",
+            "description": "VectorGraphStore resource id (declarative backend only)",
+            "default": ""
           }
         },
         "type": "object",
         "title": "ProjectConfig",
-        "description": "Project configuration model.\n\nThis section defines which reranker and embedder models should be used for\nthe project.  If any field is left empty (\"\"), the system automatically falls\nback to the globally configured defaults in the server configuration file."
+        "description": "Project configuration model.\n\nIdentifies the long-term-memory backend and the resource ids it should\nbind to. If any string field is left empty (\"\"), the server falls back to\nits globally-configured defaults.\n\nBackend selection:\n- `backend=\"event\"` (default for new projects): uses the server's event\n  memory, its vector store, segment store, and embedder.\n- `backend=\"declarative\"`: uses VectorGraphStore. Requires\n  `vector_graph_store`.\n- Empty/null `backend`: server falls back to its parse-time default\n  (declarative, for backwards compatibility with pre-discriminator clients)."
       },
       "ProjectResponse": {
         "properties": {
@@ -4449,12 +4581,18 @@
           "config": {
             "$ref": "#/components/schemas/ProjectConfig",
             "description": "\n    Configuration settings associated with this project.\n\n    Defines which models (reranker, embedder) to use. If any values within\n    `ProjectConfig` are empty, global defaults are applied.\n    "
+          },
+          "live": {
+            "type": "boolean",
+            "title": "Live",
+            "description": "\n    Whether the project's creation had completed when the project was read.\n\n    A project that is not live is pending, and `projects/delete` deletes it.\n    "
           }
         },
         "type": "object",
         "required": [
           "org_id",
-          "project_id"
+          "project_id",
+          "live"
         ],
         "title": "ProjectResponse",
         "description": "Response model returned after project operations (e.g., creation, update, fetch).\n\nContains the resolved identifiers and configuration of the project as stored\nin the system. Field formats follow the same validation rules as in\n`CreateProjectSpec`."
@@ -4571,8 +4709,9 @@
           },
           "top_k": {
             "type": "integer",
+            "minimum": 1.0,
             "title": "Top K",
-            "description": "\n    The maximum number of memories to return in the search results.\n    ",
+            "description": "\n    The maximum number of memories to return in the search results; positive.\n    ",
             "default": 10,
             "examples": [
               5,
@@ -4591,7 +4730,7 @@
           "filter": {
             "type": "string",
             "title": "Filter",
-            "description": "\n    An optional string filter applied to the memory metadata. This uses a\n    simple query language (e.g., 'metadata.user_id=123') for exact matches.\n    Multiple conditions can be combined using AND operators.  The metadata\n    fields are prefixed with 'metadata.' to distinguish them from other fields.\n    ",
+            "description": "\n    An optional string filter applied to the memory metadata. This uses a\n    simple query language (e.g., 'metadata.user_id=123') for exact matches.\n    Multiple conditions can be combined using AND operators.  The metadata\n    fields are prefixed with 'metadata.' to distinguish them from other fields.\n    A datetime field such as 'created_at' compares only with a date() literal\n    (e.g., \"created_at > date('2026-01-01T00:00:00Z')\"); a quoted string or a\n    number there is rejected as an invalid argument. A text field such as\n    'producer_id' compares only with a quoted string\n    (e.g., \"producer_id = '123'\"); a number there is rejected the same way.\n    ",
             "default": "",
             "examples": [
               "metadata.user_id=123 AND metadata.session_id=abc"
@@ -4898,7 +5037,43 @@
               }
             ],
             "title": "Database",
-            "description": "\n    The ID of the database to use for semantic memory storage.\n    Must reference a database configured in the resources section."
+            "description": "\n    The ID of the database to use for semantic memory storage.\n    Must reference a database configured in the resources section. Used by\n    legacy semantic storage backends."
+          },
+          "storage_backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Backend",
+            "description": "\n    The storage backend used for semantic memory."
+          },
+          "feature_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feature Store",
+            "description": "\n    The ID of the relational database resource used to store semantic feature\n    data when the semantic storage backend is `vector_store`."
+          },
+          "vector_collection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Collection",
+            "description": "\n    The ID of the vector store resource used to store semantic feature\n    embeddings when the semantic storage backend is `vector_store`."
           },
           "llm_model": {
             "anyOf": [
@@ -5261,6 +5436,22 @@
       },
       "UpdateLongTermMemoryConfigSpec": {
         "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "declarative",
+                  "event"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend",
+            "description": "Long-term memory backend. Omit/null to keep the existing backend; set 'declarative' or 'event' to switch."
+          },
           "embedder": {
             "anyOf": [
               {
@@ -5296,6 +5487,30 @@
             ],
             "title": "Vector Graph Store",
             "description": "\n    The ID of the vector graph store (database) for storing long-term memories.\n    Must reference a database configured in the resources section."
+          },
+          "vector_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Store",
+            "description": "VectorStore resource id (event backend only)"
+          },
+          "segment_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Store",
+            "description": "SQL engine resource id backing the segment store (event backend only)"
           },
           "enabled": {
             "anyOf": [
@@ -5315,6 +5530,22 @@
       },
       "UpdateLongTermMemorySpec": {
         "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "declarative",
+                  "event"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend",
+            "description": "Long-term memory backend. Omit/null to keep the existing backend; set 'declarative' or 'event' to switch."
+          },
           "embedder": {
             "anyOf": [
               {
@@ -5350,6 +5581,30 @@
             ],
             "title": "Vector Graph Store",
             "description": "\n    The ID of the vector graph store (database) for storing long-term memories.\n    Must reference a database configured in the resources section."
+          },
+          "vector_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Store",
+            "description": "VectorStore resource id (event backend only)"
+          },
+          "segment_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Store",
+            "description": "SQL engine resource id backing the segment store (event backend only)"
           }
         },
         "type": "object",
@@ -5462,7 +5717,56 @@
               }
             ],
             "title": "Database",
-            "description": "\n    The ID of the database to use for semantic memory storage.\n    Must reference a database configured in the resources section."
+            "description": "\n    The ID of the database to use for semantic memory storage.\n    Must reference a database configured in the resources section. Used by\n    legacy semantic storage backends."
+          },
+          "storage_backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Backend",
+            "description": "\n    The storage backend used for semantic memory."
+          },
+          "feature_store": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feature Store",
+            "description": "\n    The ID of the relational database resource used to store semantic feature\n    data when the semantic storage backend is `vector_store`."
+          },
+          "vector_collection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Collection",
+            "description": "\n    The ID of the vector store resource used to store semantic feature\n    embeddings when the semantic storage backend is `vector_store`."
+          },
+          "vector_dimensions": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Dimensions",
+            "description": "\n    The vector dimensions used for semantic memory embeddings. If omitted for\n    vector store storage, the configured embedder dimensions are used."
           },
           "llm_model": {
             "anyOf": [
@@ -5617,6 +5921,13 @@
           "type": {
             "type": "string",
             "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
           }
         },
         "type": "object",

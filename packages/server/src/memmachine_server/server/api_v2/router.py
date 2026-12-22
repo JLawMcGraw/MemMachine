@@ -1,7 +1,7 @@
 """API v2 router for MemMachine project and memory management endpoints."""
 
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Response
 from memmachine_common.api.doc import RouterDoc
@@ -41,7 +41,10 @@ from memmachine_common.api.spec import (
     GetSemanticSetIdResponse,
     GetSemanticSetIdSpec,
     GetShortTermMemoryConfigSpec,
+    HealthResponse,
+    ListedProject,
     ListMemoriesSpec,
+    ListProjectsSpec,
     ListResult,
     ListSemanticCategoryTemplatesResponse,
     ListSemanticCategoryTemplatesSpec,
@@ -49,6 +52,7 @@ from memmachine_common.api.spec import (
     ListSemanticSetIdsSpec,
     ListSemanticSetTypesResponse,
     ListSemanticSetTypesSpec,
+    LivenessResponse,
     LongTermMemoryConfigEntry,
     ProjectConfig,
     ProjectResponse,
@@ -60,6 +64,7 @@ from memmachine_common.api.spec import (
     SemanticSetEntry,
     SemanticSetTypeEntry,
     ShortTermMemoryConfigEntry,
+    StoreStatus,
     UpdateFeatureSpec,
 )
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -67,7 +72,9 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from memmachine_server import MemMachine
 from memmachine_server.common.api.version import get_version
 from memmachine_server.common.configuration.episodic_config import (
+    DeclarativeLongTermMemoryConf,
     EpisodicMemoryConfPartial,
+    EventLongTermMemoryConf,
     LongTermMemoryConfPartial,
 )
 from memmachine_server.common.errors import (
@@ -77,9 +84,17 @@ from memmachine_server.common.errors import (
     SessionAlreadyExistsError,
     SessionNotFoundError,
 )
+from memmachine_server.common.partition_registry import (
+    PartitionCreateAttemptsExhaustedError,
+    PartitionPendingError,
+)
 from memmachine_server.main.memmachine import ALL_MEMORY_TYPES
 from memmachine_server.server.api_v2.config_router import config_router
 from memmachine_server.server.api_v2.exceptions import RestError
+from memmachine_server.server.api_v2.health import (
+    StoreHealthChecker,
+    get_store_health_checker,
+)
 from memmachine_server.server.api_v2.service import (
     _add_messages_to,
     _list_target_memories,
@@ -87,11 +102,60 @@ from memmachine_server.server.api_v2.service import (
     _SessionData,
     get_memmachine,
 )
+from memmachine_server.server.metrics import metrics_registry
 
 logger = logging.getLogger(__name__)
 
 
+_CONCURRENT_CREATE_OR_DELETE_MESSAGE = (
+    "Project creation was interrupted by concurrent creations or deletions"
+)
+
 router = APIRouter()
+
+
+def _ltm_partial_from_project_config(
+    config: ProjectConfig,
+) -> LongTermMemoryConfPartial:
+    """Translate a v2 ProjectConfig into a LongTermMemoryConfPartial.
+
+    Backend selection follows the parse-time default: if the client sets
+    `backend` explicitly, honor it; otherwise leave it None and let the
+    server-side config determine the resolution (declarative for legacy
+    configs, event for wizard-generated ones).
+    """
+    return LongTermMemoryConfPartial(
+        backend=config.backend,
+        embedder=config.embedder or None,
+        reranker=config.reranker or None,
+        vector_graph_store=config.vector_graph_store or None,
+    )
+
+
+def _project_config_from_ltm(
+    ltm: DeclarativeLongTermMemoryConf | EventLongTermMemoryConf | None,
+) -> ProjectConfig:
+    """Surface a long-term-memory full conf as a v2 ProjectConfig."""
+    if ltm is None:
+        return ProjectConfig(
+            backend=None,
+            embedder="",
+            reranker="",
+            vector_graph_store="",
+        )
+    if isinstance(ltm, EventLongTermMemoryConf):
+        return ProjectConfig(
+            backend="event",
+            embedder="",
+            reranker=ltm.reranker or "",
+            vector_graph_store="",
+        )
+    return ProjectConfig(
+        backend="declarative",
+        embedder=ltm.embedder,
+        reranker=ltm.reranker,
+        vector_graph_store=ltm.vector_graph_store,
+    )
 
 
 @router.post(
@@ -110,12 +174,8 @@ async def create_project(
         project_id=spec.project_id,
     )
     try:
-        user_conf = EpisodicMemoryConfPartial(
-            long_term_memory=LongTermMemoryConfPartial(
-                embedder=spec.config.embedder or None,
-                reranker=spec.config.reranker or None,
-            )
-        )
+        ltm_partial = _ltm_partial_from_project_config(spec.config)
+        user_conf = EpisodicMemoryConfPartial(long_term_memory=ltm_partial)
         session = await memmachine.create_session(
             session_key=session_data.session_key,
             description=spec.description,
@@ -127,6 +187,18 @@ async def create_project(
         raise RestError(code=500, message="configuration error: " + str(e), ex=e) from e
     except SessionAlreadyExistsError as e:
         raise RestError(code=409, message="Project already exists", ex=e) from e
+    except PartitionPendingError as e:
+        raise RestError(
+            code=409, message="Project creation has not completed", ex=e
+        ) from e
+    except SessionNotFoundError as e:
+        raise RestError(
+            code=409, message="Project was deleted while it was created", ex=e
+        ) from e
+    except PartitionCreateAttemptsExhaustedError as e:
+        raise RestError(
+            code=409, message=_CONCURRENT_CREATE_OR_DELETE_MESSAGE, ex=e
+        ) from e
     except ValueError as e:
         raise RestError(
             code=500, message="server internal error: " + str(e), ex=e
@@ -135,11 +207,9 @@ async def create_project(
     return ProjectResponse(
         org_id=spec.org_id,
         project_id=spec.project_id,
-        description=spec.description,
-        config=ProjectConfig(
-            embedder=long_term.embedder if long_term else "",
-            reranker=long_term.reranker if long_term else "",
-        ),
+        description=session.description,
+        config=_project_config_from_ltm(long_term),
+        live=True,
     )
 
 
@@ -154,22 +224,23 @@ async def get_project(
         project_id=spec.project_id,
     )
     try:
-        session_info = await memmachine.get_session(
-            session_key=session_data.session_key
-        )
+        found = await memmachine.find_session(session_key=session_data.session_key)
     except Exception as e:
         raise RestError(code=500, message="Internal server error", ex=e) from e
-    if session_info is None:
+    if found is None:
         raise RestError(code=404, message="Project does not exist")
-    long_term = session_info.episode_memory_conf.long_term_memory
+    if found.info is None:
+        # A pending project whose creation has not written its record yet.
+        return ProjectResponse(
+            org_id=spec.org_id, project_id=spec.project_id, live=found.live
+        )
+    long_term = found.info.episode_memory_conf.long_term_memory
     return ProjectResponse(
         org_id=spec.org_id,
         project_id=spec.project_id,
-        description=session_info.description,
-        config=ProjectConfig(
-            embedder=long_term.embedder if long_term else "",
-            reranker=long_term.reranker if long_term else "",
-        ),
+        description=found.info.description,
+        config=_project_config_from_ltm(long_term),
+        live=found.live,
     )
 
 
@@ -196,18 +267,23 @@ async def get_episode_count(
 
 @router.post("/projects/list", description=RouterDoc.LIST_PROJECTS, tags=["Projects"])
 async def list_projects(
+    spec: ListProjectsSpec,
     memmachine: Annotated[MemMachine, Depends(get_memmachine)],
-) -> list[dict[str, str]]:
-    """List all projects."""
-    sessions = await memmachine.search_sessions()
+) -> list[ListedProject]:
+    """List projects in one organization."""
+    prefix = f"{spec.org_id}/"
+    try:
+        sessions = await memmachine.search_sessions(prefix)
+    except ValueError:
+        # The registry refuses a prefix that no partition name starts with.
+        return []
     return [
-        {
-            "org_id": org_id,
-            "project_id": project_id,
-        }
-        for org_id, project_id in (
-            session.split("/", 1) for session in sessions if "/" in session
+        ListedProject(
+            org_id=spec.org_id,
+            project_id=session.partition_name.removeprefix(prefix),
+            live=session.live,
         )
+        for session in sessions
     ]
 
 
@@ -242,9 +318,22 @@ async def add_memories(
     """Add memories to a project."""
     # Use types from spec if provided, otherwise use all memory types
     target_memories = spec.types or ALL_MEMORY_TYPES
-    results = await _add_messages_to(
-        target_memories=target_memories, spec=spec, memmachine=memmachine
-    )
+    try:
+        results = await _add_messages_to(
+            target_memories=target_memories, spec=spec, memmachine=memmachine
+        )
+    except ValueError as e:
+        raise RestError(code=422, message="invalid argument", ex=e) from e
+    except SessionNotFoundError as e:
+        raise RestError(code=404, message="Project does not exist", ex=e) from e
+    except PartitionPendingError as e:
+        raise RestError(
+            code=409, message="Project creation has not completed", ex=e
+        ) from e
+    except PartitionCreateAttemptsExhaustedError as e:
+        raise RestError(
+            code=409, message=_CONCURRENT_CREATE_OR_DELETE_MESSAGE, ex=e
+        ) from e
     return AddMemoriesResponse(results=results)
 
 
@@ -266,6 +355,14 @@ async def search_memories(
         )
     except ValueError as e:
         raise RestError(code=422, message="invalid argument", ex=e) from e
+    except PartitionPendingError as e:
+        raise RestError(
+            code=409, message="Project creation has not completed", ex=e
+        ) from e
+    except PartitionCreateAttemptsExhaustedError as e:
+        raise RestError(
+            code=409, message=_CONCURRENT_CREATE_OR_DELETE_MESSAGE, ex=e
+        ) from e
     except RuntimeError as e:
         if "No session info found for session" in str(e):
             raise RestError(code=404, message="Project does not exist", ex=e) from e
@@ -284,9 +381,12 @@ async def list_memories(
 ) -> ListResult:
     """List memories in a project."""
     target_memories = [spec.type] if spec.type is not None else ALL_MEMORY_TYPES
-    return await _list_target_memories(
-        target_memories=target_memories, spec=spec, memmachine=memmachine
-    )
+    try:
+        return await _list_target_memories(
+            target_memories=target_memories, spec=spec, memmachine=memmachine
+        )
+    except ValueError as e:
+        raise RestError(code=422, message="invalid argument", ex=e) from e
 
 
 @router.post(
@@ -1026,17 +1126,56 @@ async def configure_long_term_memory(
 )
 async def metrics() -> Response:
     """Expose Prometheus metrics endpoint."""
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    return Response(generate_latest(metrics_registry()), media_type=CONTENT_TYPE_LATEST)
 
 
-@router.get("/health", description=RouterDoc.HEALTH_CHECK, tags=["System"])
-async def health_check() -> dict[str, str]:
-    """Health check endpoint for container orchestration."""
-    return {
-        "status": "healthy",
-        "service": "memmachine",
-        "version": get_version().server_version,
-    }
+@router.get(
+    "/ready",
+    description=RouterDoc.READINESS_CHECK,
+    tags=["System"],
+    responses={
+        503: {
+            "model": HealthResponse,
+            "description": "A required store did not answer",
+        },
+    },
+)
+async def readiness_check(
+    response: Response,
+    checker: Annotated[StoreHealthChecker, Depends(get_store_health_checker)],
+) -> HealthResponse:
+    """
+    Report whether the stores in use answer, for readiness checks.
+
+    A store is in use when the memory configuration names it or the server
+    holds a client for it. Only a failing required store answers 503.
+    """
+    stores = await checker.check()
+    failing = [store for store in stores if store.status is not StoreStatus.OK]
+    status: Literal["healthy", "degraded", "unhealthy"]
+    if any(store.required for store in failing):
+        status = "unhealthy"
+        response.status_code = 503
+    elif failing:
+        status = "degraded"
+    else:
+        status = "healthy"
+    return HealthResponse(
+        status=status,
+        service="memmachine",
+        version=get_version().server_version,
+        stores=stores,
+    )
+
+
+@router.get("/live", description=RouterDoc.LIVENESS_CHECK, tags=["System"])
+async def liveness_check() -> LivenessResponse:
+    """Report that the server answers requests, for liveness checks."""
+    return LivenessResponse(
+        status="alive",
+        service="memmachine",
+        version=get_version().server_version,
+    )
 
 
 def load_v2_api_router(app: FastAPI, *, with_config_api: bool = False) -> APIRouter:

@@ -1,13 +1,16 @@
+import asyncio
+import contextlib
 from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
 from pydantic import JsonValue
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import delete, insert
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from memmachine_server.common.configuration.episodic_config import (
+    DeclarativeLongTermMemoryConf,
     EpisodicMemoryConf,
-    LongTermMemoryConf,
     ShortTermMemoryConf,
 )
 from memmachine_server.common.errors import (
@@ -40,7 +43,7 @@ def mock_metrics_factory():
         def get_summary(self, name, description, label_names=...):
             return self.summaries
 
-        def get_gauge(self, name, description, label_names=...):
+        def get_gauge(self, name, description, label_names=..., *, additive=False):
             return self.gauge
 
         def get_histogram(self, name, description, label_names=...):
@@ -61,7 +64,7 @@ def episodic_memory_conf():
     """Fixture for a dummy EpisodicMemoryConf object."""
     return EpisodicMemoryConf(
         session_key="test_session",
-        long_term_memory=LongTermMemoryConf(
+        long_term_memory=DeclarativeLongTermMemoryConf(
             session_id="test_session",
             vector_graph_store="test_store",
             embedder="test_embedder",
@@ -83,21 +86,21 @@ def episodic_memory_conf():
 async def session_manager(sqlalchemy_engine: AsyncEngine):
     """Fixture for SessionDataManagerImpl, with tables created."""
     manager = SessionDataManagerSQL(engine=sqlalchemy_engine)
-    await manager.create_tables()
+    await manager.prepare()
     yield manager
     await manager.drop_tables()
     await manager.close()
 
 
 @pytest.mark.asyncio
-async def test_create_tables(sqlalchemy_engine: AsyncEngine):
-    """Test that create_tables creates the expected tables."""
+async def test_prepare(sqlalchemy_engine: AsyncEngine):
+    """Test that prepare creates the expected tables."""
     manager = SessionDataManagerSQL(engine=sqlalchemy_engine)
-    await manager.create_tables()
+    await manager.prepare()
 
 
 @pytest.mark.asyncio
-async def test_create_new_session(
+async def test_create_or_validate_session(
     session_manager: SessionDataManager,
     episodic_memory_conf: EpisodicMemoryConf,
 ):
@@ -107,7 +110,7 @@ async def test_create_new_session(
     description = "A test session"
     metadata: dict[str, JsonValue] = {"user": "tester"}
 
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         config,
         episodic_memory_conf,
@@ -127,29 +130,179 @@ async def test_create_new_session(
 
 
 @pytest.mark.asyncio
-async def test_create_existing_session_raises_error(
+async def test_create_or_validate_existing_session_with_matching_data_succeeds(
     session_manager: SessionDataManager,
     episodic_memory_conf: EpisodicMemoryConf,
 ):
-    """Test that creating a session that already exists raises a ValueError."""
+    """A matching retry leaves the original session intact."""
     session_key = "session1"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
-        {},
+        {"setting": "value"},
         episodic_memory_conf,
-        "",
-        {},
+        "original description",
+        {"owner": "tester"},
     )
+
+    await session_manager.create_or_validate_session(
+        session_key,
+        {"setting": "value"},
+        episodic_memory_conf,
+        "new description",
+        {"owner": "tester"},
+    )
+
+    session_info = await session_manager.get_session_info(session_key)
+    assert session_info is not None
+    assert session_info.description == "original description"
+    assert session_info.configuration == {"setting": "value"}
+    assert session_info.user_metadata == {"owner": "tester"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_field", [None, "configuration", "param", "metadata"])
+async def test_concurrent_creation_validates_the_committed_session(
+    session_manager: SessionDataManager,
+    episodic_memory_conf: EpisodicMemoryConf,
+    monkeypatch: pytest.MonkeyPatch,
+    changed_field: str | None,
+) -> None:
+    """Workers racing for one key get the normal validation result.
+
+    Each worker's first read waits for the other's, or for a second, so the
+    workers both read before either writes wherever the database lets them.
+    On SQLite, where creation's transaction holds the write lock from BEGIN,
+    the second worker reads only once the first commits.
+    """
+    both_read = asyncio.Event()
+    original_execute = AsyncSession.execute
+    select_count = 0
+
+    async def synchronized_select(db_session: AsyncSession, statement, *args, **kwargs):
+        nonlocal select_count
+        result = await original_execute(db_session, statement, *args, **kwargs)
+        if statement.is_select and select_count < 2:
+            select_count += 1
+            if select_count == 2:
+                both_read.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(both_read.wait(), 1)
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", synchronized_select)
+    configurations: list[dict[str, JsonValue]] = [
+        {"owner": "first"},
+        {"owner": "second" if changed_field == "configuration" else "first"},
+    ]
+    params = [episodic_memory_conf, episodic_memory_conf.model_copy(deep=True)]
+    if changed_field == "param":
+        params[1].enabled = not params[1].enabled
+    metadata: list[dict[str, JsonValue]] = [
+        {"source": "first"},
+        {"source": "second" if changed_field == "metadata" else "first"},
+    ]
+
+    async def create_session(index: int) -> None:
+        await session_manager.create_or_validate_session(
+            "shared-session", configurations[index], params[index], "", metadata[index]
+        )
+
+    results = await asyncio.gather(
+        *(create_session(index) for index in range(2)),
+        return_exceptions=True,
+    )
+
+    if changed_field is not None:
+        assert sum(result is None for result in results) == 1
+        assert (
+            sum(isinstance(result, SessionAlreadyExistsError) for result in results)
+            == 1
+        )
+    else:
+        assert results == [None, None]
+
+    session_info = await session_manager.get_session_info("shared-session")
+    assert session_info is not None
+    assert session_info.configuration in configurations
+    assert session_info.user_metadata in metadata
+    assert session_info.episode_memory_conf in params
+
+
+@pytest.mark.asyncio
+async def test_create_retries_when_conflicting_session_disappears(
+    session_manager: SessionDataManagerSQL,
+    episodic_memory_conf: EpisodicMemoryConf,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deleted conflict winner lets the pending creator insert its row."""
+    original_execute = AsyncSession.execute
+    insert_count = 0
+    select_count = 0
+    session_key = "disappearing-session"
+
+    async def interleaved_execute(db_session: AsyncSession, statement, *args, **kwargs):
+        nonlocal insert_count, select_count
+        if statement.is_insert:
+            insert_count += 1
+            if insert_count == 1:
+                await original_execute(
+                    db_session,
+                    insert(session_manager.SessionConfig).values(
+                        session_key=session_key,
+                        timestamp=0,
+                        configuration={"owner": "other"},
+                        param_data=episodic_memory_conf.model_dump(mode="json"),
+                        description="",
+                        user_metadata={},
+                    ),
+                )
+        elif statement.is_select:
+            select_count += 1
+            if select_count == 2:
+                await original_execute(
+                    db_session,
+                    delete(session_manager.SessionConfig).where(
+                        session_manager.SessionConfig.session_key == session_key
+                    ),
+                )
+        return await original_execute(db_session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", interleaved_execute)
+    await session_manager.create_or_validate_session(
+        session_key, {"owner": "request"}, episodic_memory_conf, "", {}
+    )
+    session_info = await session_manager.get_session_info(session_key)
+    assert session_info is not None
+    assert session_info.configuration == {"owner": "request"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_field", ["configuration", "param", "metadata"])
+async def test_create_or_validate_existing_session_with_conflicting_data_raises_error(
+    session_manager: SessionDataManager,
+    episodic_memory_conf: EpisodicMemoryConf,
+    changed_field: str,
+):
+    """A reused key cannot silently keep a different configuration or metadata."""
+    session_key = "session1"
+    await session_manager.create_or_validate_session(
+        session_key, {}, episodic_memory_conf, "", {}
+    )
+    config: dict[str, JsonValue] = (
+        {"different": True} if changed_field == "configuration" else {}
+    )
+    metadata: dict[str, JsonValue] = (
+        {"different": True} if changed_field == "metadata" else {}
+    )
+    param = episodic_memory_conf.model_copy(deep=True)
+    if changed_field == "param":
+        param.enabled = not param.enabled
 
     with pytest.raises(
         SessionAlreadyExistsError, match=f"Session '{session_key}' already exists"
     ):
-        await session_manager.create_new_session(
-            session_key,
-            {},
-            episodic_memory_conf,
-            "",
-            {},
+        await session_manager.create_or_validate_session(
+            session_key, config, param, "", metadata
         )
 
 
@@ -160,7 +313,7 @@ async def test_delete_session(
 ):
     """Test deleting an existing session."""
     session_key = "session_to_delete"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         {},
         episodic_memory_conf,
@@ -209,21 +362,21 @@ async def test_get_sessions(
 ):
     """Test retrieving session keys with and without filters."""
     # Create some sessions
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         "session1",
         {},
         episodic_memory_conf,
         "",
         {"tag": "A", "user": "1"},
     )
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         "session2",
         {},
         episodic_memory_conf,
         "",
         {"tag": "B", "user": "1"},
     )
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         "session3",
         {},
         episodic_memory_conf,
@@ -255,6 +408,38 @@ async def test_get_sessions(
 
 
 @pytest.mark.asyncio
+async def test_get_sessions_filters_by_status(
+    session_manager: SessionDataManager,
+    episodic_memory_conf: EpisodicMemoryConf,
+):
+    """Test that a status filter excludes sessions in other states."""
+    for session_key, tag in (("live", "A"), ("deleted", "A"), ("other", "B")):
+        await session_manager.create_or_validate_session(
+            session_key,
+            {},
+            episodic_memory_conf,
+            "",
+            {"tag": tag},
+        )
+    await session_manager.update_session_status(
+        "deleted", SessionDataManager.SessionStatus.Deleted
+    )
+
+    active = await session_manager.get_sessions(
+        status=SessionDataManager.SessionStatus.Active
+    )
+    assert sorted(active) == ["live", "other"]
+
+    active_a = await session_manager.get_sessions(
+        filters={"tag": "A"}, status=SessionDataManager.SessionStatus.Active
+    )
+    assert active_a == ["live"]
+
+    all_sessions = await session_manager.get_sessions()
+    assert sorted(all_sessions) == ["deleted", "live", "other"]
+
+
+@pytest.mark.asyncio
 async def test_get_sessions_empty(session_manager: SessionDataManager):
     """Test retrieving sessions when none exist."""
     sessions = await session_manager.get_sessions()
@@ -268,7 +453,7 @@ async def test_save_short_term_memory_new(
 ):
     """Test saving short-term memory for a session for the first time."""
     session_key = "stm_session_1"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         {},
         episodic_memory_conf,
@@ -303,7 +488,7 @@ async def test_save_short_term_memory_update(
 ):
     """Test updating existing short-term memory for a session."""
     session_key = "stm_session_2"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         {},
         episodic_memory_conf,
@@ -353,7 +538,7 @@ async def test_get_short_term_memory_nonexistent(
 ):
     """Test that getting STM for which none has been saved raises a ValueError."""
     session_key = "session_no_stm"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         {},
         episodic_memory_conf,
@@ -375,7 +560,7 @@ async def test_delete_session_cascades_to_short_term_memory(
 ):
     """Test that deleting a session also deletes its associated short-term memory data."""
     session_key = "cascade_delete_session"
-    await session_manager.create_new_session(
+    await session_manager.create_or_validate_session(
         session_key,
         {},
         episodic_memory_conf,
@@ -396,3 +581,100 @@ async def test_delete_session_cascades_to_short_term_memory(
         match=f"session {session_key} does not have short term memory",
     ):
         await session_manager.get_short_term_memory(session_key)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_episodic_config_updates_both_land(
+    session_manager: SessionDataManagerSQL,
+    episodic_memory_conf: EpisodicMemoryConf,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Two updates of different flags on one session both land.
+
+    The first update to read the session is held there until the second
+    reads it too, or for a second. An update that read the session without
+    locking it would overwrite the other's flag with the value it read.
+    """
+    await session_manager.create_or_validate_session(
+        "flags", {}, episodic_memory_conf, "", {}
+    )
+    held = asyncio.Event()
+    second_read = asyncio.Event()
+    original_execute = AsyncSession.execute
+
+    async def interleaved_execute(db_session: AsyncSession, statement, *args, **kwargs):
+        result = await original_execute(db_session, statement, *args, **kwargs)
+        if statement.is_select:
+            if not held.is_set():
+                held.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(second_read.wait(), 1)
+            else:
+                second_read.set()
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", interleaved_execute)
+    await asyncio.wait_for(
+        asyncio.gather(
+            session_manager.update_session_episodic_config(
+                "flags", long_term_memory_enabled=False
+            ),
+            session_manager.update_session_episodic_config(
+                "flags", short_term_memory_enabled=False
+            ),
+        ),
+        30,
+    )
+    monkeypatch.setattr(AsyncSession, "execute", original_execute)
+
+    session_info = await session_manager.get_session_info("flags")
+    assert session_info is not None
+    assert not session_info.episode_memory_conf.long_term_memory_enabled
+    assert not session_info.episode_memory_conf.short_term_memory_enabled
+
+
+@pytest.mark.asyncio
+async def test_update_and_get_session_status(
+    session_manager: SessionDataManager,
+    episodic_memory_conf: EpisodicMemoryConf,
+):
+    """Test updating session status and retrieving by status."""
+    # Create sessions
+    await session_manager.create_or_validate_session(
+        "session_active_1", {}, episodic_memory_conf, "", {}
+    )
+    await session_manager.create_or_validate_session(
+        "session_active_2", {}, episodic_memory_conf, "", {}
+    )
+    await session_manager.create_or_validate_session(
+        "session_to_delete", {}, episodic_memory_conf, "", {}
+    )
+
+    # Verify default status is active
+    active_sessions = await session_manager.get_sessions_by_status("active")
+    assert len(active_sessions) == 3
+    assert "session_active_1" in active_sessions
+    assert "session_active_2" in active_sessions
+    assert "session_to_delete" in active_sessions
+
+    # Update status
+    await session_manager.update_session_status("session_to_delete", "delete")
+
+    # Verify status update
+    session_info = await session_manager.get_session_info(
+        "session_to_delete", status=SessionDataManager.SessionStatus.Deleted
+    )
+    assert session_info is not None
+    assert session_info.status == "delete"
+
+    # Verify filtering by status
+    active_sessions = await session_manager.get_sessions_by_status("active")
+    assert len(active_sessions) == 2
+    assert "session_active_1" in active_sessions
+    assert "session_active_2" in active_sessions
+    assert "session_to_delete" not in active_sessions
+
+    delete_sessions = await session_manager.get_sessions_by_status("delete")
+    assert len(delete_sessions) == 1
+    assert "session_to_delete" in delete_sessions

@@ -1,10 +1,21 @@
 """Core MemMachine orchestration logic."""
 
 import asyncio
+import contextlib
 import logging
 from asyncio import Task
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final, Protocol
+from uuid import UUID, uuid4
 
 from memmachine_common.api import MemoryType
 from pydantic import BaseModel, InstanceOf, JsonValue, ValidationError
@@ -13,6 +24,7 @@ from memmachine_server.common.configuration import Configuration
 from memmachine_server.common.configuration.episodic_config import (
     EpisodicMemoryConf,
     EpisodicMemoryConfPartial,
+    EventLongTermMemoryConf,
     LongTermMemoryConfPartial,
     ShortTermMemoryConfPartial,
 )
@@ -20,12 +32,14 @@ from memmachine_server.common.configuration.retrieval_config import RetrievalAge
 from memmachine_server.common.episode_store import (
     Episode,
     EpisodeEntry,
-    EpisodeIdT,
     EpisodeResponse,
 )
 from memmachine_server.common.errors import (
     ConfigurationError,
+    InvalidArgumentError,
+    ResourceNotFoundError,
     ResourceNotReadyError,
+    SessionAlreadyExistsError,
     SessionNotFoundError,
 )
 from memmachine_server.common.filter.filter_parser import (
@@ -37,8 +51,19 @@ from memmachine_server.common.filter.filter_parser import (
 from memmachine_server.common.filter.filter_parser import (
     FilterExpr,
     parse_filter,
-    to_property_filter,
 )
+from memmachine_server.common.metrics_factory import OperationTracker
+from memmachine_server.common.partition_registry import (
+    ListedPartition,
+    PartitionAlreadyExistsError,
+    PartitionCreateAttemptsExhaustedError,
+    PartitionDeletedError,
+    PartitionManager,
+    PartitionPendingError,
+    Registration,
+    validate_partition_name,
+)
+from memmachine_server.common.property_keys import validate_user_property_key
 from memmachine_server.common.resource_manager.resource_manager import (
     ResourceManagerImpl,
 )
@@ -46,6 +71,9 @@ from memmachine_server.common.session_manager.session_data_manager import (
     SessionDataManager,
 )
 from memmachine_server.episodic_memory import EpisodicMemory
+from memmachine_server.episodic_memory.long_term_memory.service_locator import (
+    deployment_event_memory_ids,
+)
 from memmachine_server.retrieval_agent import create_retrieval_agent
 from memmachine_server.retrieval_agent.common.agent_api import (
     AgentToolBase,
@@ -55,6 +83,7 @@ from memmachine_server.retrieval_agent.common.agent_api import (
 from memmachine_server.semantic_memory.config_store.config_store import (
     SemanticConfigStorage,
 )
+from memmachine_server.semantic_memory.semantic_memory import with_has_set_ids
 from memmachine_server.semantic_memory.semantic_model import (
     CategoryIdT,
     FeatureIdT,
@@ -67,12 +96,70 @@ from memmachine_server.semantic_memory.semantic_model import (
 from memmachine_server.semantic_memory.semantic_session_manager import (
     SemanticSessionManager,
 )
+from memmachine_server.semantic_memory.storage.storage_base import SemanticStorage
+
+from .partitioned_stores import (
+    EpisodePartitionedStore,
+    LongTermMemoryPartitionedStore,
+    SessionDataPartitionedStore,
+)
 
 logger = logging.getLogger(__name__)
 
 
 ALL_MEMORY_TYPES: Final[list[MemoryType]] = list(MemoryType)
-EPISODE_DELETE_BATCH_SIZE: Final[int] = 1000
+
+_PARTITION_NAMESPACE = "memmachine"
+"""The partition namespace MemMachine owns, the same in every deployment.
+
+The registry finds a partition by its namespace and its name, so the
+namespace stays the same for the registered partitions to stay findable.
+"""
+
+# Maximum number of attempts to get or create a partition, and the seconds to
+# wait after an attempt that found the partition pending.
+_MAX_GET_OR_CREATE_ATTEMPTS = 10
+_GET_OR_CREATE_RETRY_DELAY_SECONDS = 1
+
+# Number of partitions requested from the registry in one listing call.
+_SESSION_LIST_PAGE_SIZE = 1000
+
+
+def _raise_add_episode_errors(
+    task_names: Sequence[str], results: Sequence[object], episode_ids: list[UUID]
+) -> None:
+    """Log every failed write and propagate the first failure."""
+    first_error: BaseException | None = None
+    for task_name, result in zip(task_names, results, strict=True):
+        if isinstance(result, BaseException):
+            logger.error(
+                "Failed to add episodes %s to %s",
+                episode_ids,
+                task_name,
+                exc_info=(type(result), result, result.__traceback__),
+            )
+            if first_error is None:
+                first_error = result
+    if first_error is not None:
+        raise first_error
+
+
+@dataclass(frozen=True)
+class FoundSession:
+    """
+    A session found under a session key, as it was when it was found.
+
+    Attributes:
+        live (bool):
+            Whether the session's creation had completed. A session that is
+            not live is pending.
+        info (SessionDataManager.SessionInfo | None):
+            The session's stored info. None for a pending session whose
+            creation has not written it yet.
+    """
+
+    live: bool
+    info: SessionDataManager.SessionInfo | None
 
 
 class MemMachine:
@@ -157,18 +244,51 @@ class MemMachine:
         if ltm.embedder is None:
             return
 
-        ltm.reranker = self._resolve_ltm_resource_default(
-            current_value=ltm.reranker,
-            default_getter=lambda: self._conf.default_long_term_memory_reranker,
-            missing_warning=(
-                "No default reranker configured; disabling long-term episodic memory."
-            ),
-        )
-        if ltm.reranker is None:
-            return
+        # Reranker is required for declarative; optional for event.
+        # `backend is None` means the writer predates the discriminator, so
+        # treat it as declarative for backwards compatibility (matches the
+        # parse-time default).
+        backend = ltm.backend if ltm.backend is not None else "declarative"
+        if backend == "declarative":
+            ltm.reranker = self._resolve_ltm_resource_default(
+                current_value=ltm.reranker,
+                default_getter=lambda: self._conf.default_long_term_memory_reranker,
+                missing_warning=(
+                    "No default reranker configured; disabling long-term episodic memory."
+                ),
+            )
+            if ltm.reranker is None:
+                return
 
-        if ltm.vector_graph_store is None:
-            ltm.vector_graph_store = "default_store"
+            if ltm.vector_graph_store is None:
+                ltm.vector_graph_store = "default_store"
+        else:
+            # Event backend: reranker is optional; only resolve if explicit or
+            # available as a default.
+            if ltm.reranker is None:
+                try:
+                    ltm.reranker = self._conf.default_long_term_memory_reranker
+                except Exception:
+                    ltm.reranker = None
+
+            # vector_store, segment_store, and partition_registry are required
+            # to materialize an event-backed long-term memory. If any is
+            # missing, disable.
+            missing = [
+                name
+                for name, value in (
+                    ("vector_store", ltm.vector_store),
+                    ("segment_store", ltm.segment_store),
+                    ("partition_registry", ltm.partition_registry),
+                )
+                if value is None
+            ]
+            if missing:
+                self._disable_long_term_memory(
+                    "Event-backed long-term memory requires vector_store, "
+                    f"segment_store, and partition_registry; missing: "
+                    f"{', '.join(missing)}. Disabling long-term episodic memory."
+                )
 
     def _disable_long_term_memory(self, warning_message: str) -> None:
         """Disable long-term memory and emit a warning message."""
@@ -187,7 +307,7 @@ class MemMachine:
             return current_value
         try:
             return default_getter()
-        except (ConfigurationError, Exception):
+        except Exception:
             self._disable_long_term_memory(missing_warning)
             return None
 
@@ -278,14 +398,8 @@ class MemMachine:
             if self._retrieval_agent is not None:
                 return self._retrieval_agent
             try:
-                llm_model = await self._resources.get_language_model(
-                    conf.llm_model,
-                    validate=True,
-                )
-                reranker = await self._resources.get_reranker(
-                    conf.reranker,
-                    validate=True,
-                )
+                llm_model = await self._resources.get_language_model(conf.llm_model)
+                reranker = await self._resources.get_reranker(conf.reranker)
             except Exception:
                 logger.exception("Failed to initialize retrieval agent resources.")
                 return None
@@ -294,12 +408,168 @@ class MemMachine:
                 self._retrieval_agent = create_retrieval_agent(
                     model=llm_model,
                     reranker=reranker,
+                    use_optimized_coq=conf.use_optimized_coq,
+                    optimized_coq=conf.optimized_coq,
                 )
             except Exception:
                 logger.exception("Failed to initialize retrieval agent.")
                 return None
 
         return self._retrieval_agent
+
+    async def _partition_manager(
+        self,
+        create_session_record: Callable[[str], Awaitable[None]] | None = None,
+    ) -> PartitionManager:
+        """
+        Build a partition manager for MemMachine's partition namespace.
+
+        A session is a partition of the namespace. The partition's name is
+        the session key, and the string of the partition's UUID is the
+        partition key, under which the components store the session's data.
+
+        The first call for a resource manager starts the namespace's
+        registry and its background purge rounds.
+
+        Args:
+            create_session_record:
+                Writes the record of a partition being created, under the
+                partition key passed to it. If None, the manager cannot
+                create a partition: its session data store raises
+                RuntimeError (default: None).
+        """
+        episode_store = EpisodePartitionedStore(self._resources)
+        long_term_memory_store = LongTermMemoryPartitionedStore(self._resources)
+        partition_registry = await self._resources.get_partition_registry(
+            self._conf.session_manager.database,
+            partition_namespace=_PARTITION_NAMESPACE,
+            tombstone_retention_seconds=(
+                self._conf.session_manager.tombstone_retention_seconds
+            ),
+            # Purge rounds create no partition, so their session data store
+            # is built without the function that writes a record.
+            partitioned_stores=[
+                SessionDataPartitionedStore(self._resources),
+                episode_store,
+                long_term_memory_store,
+            ],
+        )
+        return PartitionManager(
+            partition_registry,
+            [
+                SessionDataPartitionedStore(self._resources, create_session_record),
+                episode_store,
+                long_term_memory_store,
+            ],
+            tracker=OperationTracker(
+                await self._resources.get_metrics_factory("prometheus"),
+                prefix=_PARTITION_NAMESPACE,
+            ),
+        )
+
+    async def _live_partition(self, session_key: str) -> Registration | None:
+        """
+        Return the live partition registered under a session key, or None.
+
+        Returns None if no partition has the session key, if the partition
+        that has it is pending, or if the registry refuses the session key
+        as a partition name.
+        """
+        partition_manager = await self._partition_manager()
+        try:
+            return await partition_manager.resolve_partition(session_key)
+        except (PartitionPendingError, ValueError):
+            return None
+
+    async def _get_or_create_partition(self, session_key: str) -> Registration:
+        """
+        Return the live partition registered under a session key, creating it if no partition has the session key.
+
+        A partition created here has the deployment's default configuration.
+        If another creation has the session key pending, this waits and
+        retries a bounded number of times.
+
+        Raises:
+            ValueError:
+                If the registry refuses the session key as a partition name.
+            PartitionPendingError:
+                If the partition is pending under another creation at the
+                last attempt.
+            PartitionCreateAttemptsExhaustedError:
+                If the registry gave up creating the partition, or if the
+                last attempt was interrupted by a concurrent creation or
+                deletion under the same session key.
+            Exception:
+                Whatever a store raised while creating the partition.
+
+        """
+        partition_manager = await self._partition_manager()
+        pending_error: PartitionPendingError | None = None
+        for _ in range(_MAX_GET_OR_CREATE_ATTEMPTS):
+            if pending_error is not None:
+                await asyncio.sleep(_GET_OR_CREATE_RETRY_DELAY_SECONDS)
+            try:
+                registration = await partition_manager.resolve_partition(session_key)
+                if registration is None:
+                    await self._create_partition(session_key)
+                    registration = await partition_manager.resolve_partition(
+                        session_key
+                    )
+            except PartitionPendingError as err:
+                pending_error = err
+                continue
+            except (PartitionAlreadyExistsError, PartitionDeletedError):
+                pending_error = None
+                continue
+            pending_error = None
+            if registration is not None:
+                return registration
+        if pending_error is not None:
+            raise pending_error
+        raise PartitionCreateAttemptsExhaustedError(
+            f"Getting or creating the partition of session {session_key!r} made "
+            f"no progress after {_MAX_GET_OR_CREATE_ATTEMPTS} attempts"
+        )
+
+    @staticmethod
+    async def _require_live_partition(
+        registration: Registration, session_key: str
+    ) -> None:
+        """
+        Check that a registration's partition has not been deleted.
+
+        Raises:
+            SessionNotFoundError: If the partition has been deleted.
+
+        """
+        try:
+            await registration.require_current()
+        except PartitionDeletedError as err:
+            raise SessionNotFoundError(session_key) from err
+
+    async def _delete_session_semantic_memory(
+        self,
+        session: SessionData,
+        semantic_storage: SemanticStorage,
+    ) -> None:
+        set_ids = SemanticSessionManager.project_deletion_set_ids(
+            org_id=session.org_id,
+            project_id=session.project_id,
+        )
+        if not set_ids:
+            # An empty filter would delete every feature in the store.
+            raise RuntimeError(
+                f"Session {session.session_key} has no semantic set ids to delete."
+            )
+        await semantic_storage.delete_feature_set(
+            filter_expr=with_has_set_ids(set_ids, None)
+        )
+
+    async def _semantic_deletion_storage(self) -> SemanticStorage | None:
+        if not self._conf.semantic_memory.storage_configured():
+            logger.debug("No semantic storage configured; skipping semantic cleanup.")
+            return None
+        return await self._resources.get_semantic_storage()
 
     async def start(self) -> None:
         """
@@ -311,15 +581,35 @@ class MemMachine:
         """
         if self._started:
             return
+        # This call starts the registry of MemMachine's partition namespace
+        # and the namespace's background purge rounds, so deleted partitions
+        # are purged from the time MemMachine starts.
+        await self._partition_manager()
         self._started = True
 
         if self._conf.semantic_memory.enabled:
             semantic_service = await self._resources.get_semantic_service()
-            await semantic_service.start()
+            await semantic_service.start(is_episode_live=self._is_episode_live)
         else:
             logger.info(
                 "Semantic memory is disabled; skipping semantic service startup."
             )
+
+    async def _is_episode_live(self, episode: Episode) -> bool:
+        """
+        Return whether an episode is stored under the partition key of a live session.
+
+        Raises:
+            PartitionPendingError:
+                If the partition with the episode's partition key is pending.
+            ValueError:
+                If the episode's session key is not the string of a UUID.
+        """
+        partition_uuid = UUID(episode.session_key)
+        partition_manager = await self._partition_manager()
+        return (
+            await partition_manager.resolve_partition_uuid(partition_uuid) is not None
+        )
 
     async def stop(self) -> None:
         """
@@ -332,7 +622,6 @@ class MemMachine:
         if not self._started:
             return
         self._started = False
-
         if self._conf.semantic_memory.enabled:
             semantic_service = await self._resources.get_semantic_service()
             await semantic_service.stop()
@@ -361,7 +650,8 @@ class MemMachine:
             The resolved episodic memory configuration.
 
         Raises:
-            ConfigurationError: If the merged configuration is invalid.
+            ConfigurationError: If the merged configuration is invalid, or
+                has event memory on a deployment that configures none.
 
         """
         # Get default prompts from config, with fallbacks
@@ -373,7 +663,9 @@ class MemMachine:
             user_conf.session_key = session_key
             episodic_conf = user_conf.merge(self._conf.episodic_memory)
             if episodic_conf.long_term_memory is not None:
-                if episodic_conf.long_term_memory.embedder is not None:
+                if isinstance(episodic_conf.long_term_memory, EventLongTermMemoryConf):
+                    deployment_event_memory_ids(self._conf)
+                elif episodic_conf.long_term_memory.embedder is not None:
                     self._conf.check_embedder(episodic_conf.long_term_memory.embedder)
                 if episodic_conf.long_term_memory.reranker is not None:
                     self._conf.check_reranker(episodic_conf.long_term_memory.reranker)
@@ -408,6 +700,11 @@ class MemMachine:
         """
         Create and persist a new session.
 
+        Creates the session's partition and writes the session's record
+        under the partition key. If a live partition already has the session
+        key, the existing session is returned when `user_conf` resolves to
+        the configuration in its stored record.
+
         Args:
             session_key: Unique identifier for the session.
             description: Optional human-readable session description.
@@ -416,27 +713,143 @@ class MemMachine:
         Returns:
             The created session info.
 
-        """
-        if not self._conf.episodic_memory.enabled:
-            episodic_memory_conf = self._disabled_episodic_conf(session_key)
-        else:
-            episodic_memory_conf = self._with_default_episodic_memory_conf(
-                user_conf=user_conf,
-                session_key=session_key,
-            )
+        Raises:
+            InvalidArgumentError:
+                If the registry refuses the session key as a partition name.
+            ConfigurationError:
+                If `user_conf` does not resolve to a valid configuration.
+            PartitionPendingError:
+                If another creation has reserved the session key and has
+                not completed.
+            PartitionCreateAttemptsExhaustedError:
+                If the registry gave up reserving the session key.
+            SessionAlreadyExistsError:
+                If a live partition has the session key and its stored
+                configuration differs from the one `user_conf` resolves to.
+            SessionNotFoundError:
+                If the session was deleted while it was being created.
+            Exception:
+                Whatever a store raised while creating the partition.
 
+        """
+        try:
+            validate_partition_name(session_key)
+        except ValueError as err:
+            raise InvalidArgumentError(str(err)) from err
+        # The episodic memory configuration is resolved before the partition
+        # is reserved, so an invalid configuration reserves nothing.
+        self._episodic_memory_conf(user_conf=user_conf, session_key=session_key)
+
+        partition_manager = await self._partition_manager()
+        try:
+            # A partition that already has the session key is live or
+            # pending. Resolving the session key returns a live partition and
+            # raises for a pending one.
+            with contextlib.suppress(PartitionAlreadyExistsError):
+                await self._create_partition(
+                    session_key, description=description, user_conf=user_conf
+                )
+            registration = await partition_manager.resolve_partition(session_key)
+        except PartitionDeletedError as err:
+            raise SessionNotFoundError(session_key) from err
+        if registration is None:
+            raise SessionNotFoundError(session_key)
+        partition_key = str(registration.partition_uuid)
+
+        try:
+            # For a partition that was already live, this compares the
+            # stored configuration with `user_conf`.
+            await self._create_or_validate_session_record(
+                partition_key, description=description, user_conf=user_conf
+            )
+        except SessionAlreadyExistsError as err:
+            raise SessionAlreadyExistsError(session_key) from err
+        await self._require_live_partition(registration, session_key)
         session_data_manager = await self._resources.get_session_data_manager()
-        await session_data_manager.create_new_session(
-            session_key=session_key,
-            configuration={},
-            param=episodic_memory_conf,
-            description=description,
-            metadata={},
+        ret = await session_data_manager.get_session_info(
+            partition_key, status=SessionDataManager.SessionStatus.Active
         )
-        ret = await self.get_session(session_key=session_key)
         if ret is None:
             raise RuntimeError(f"Failed to create session {session_key}")
         return ret
+
+    async def _create_partition(
+        self,
+        session_key: str,
+        *,
+        description: str = "",
+        user_conf: EpisodicMemoryConfPartial | None = None,
+    ) -> None:
+        """
+        Create a session's partition, with the session's record.
+
+        The record is written while the partition is pending, so every live
+        partition has its record.
+
+        Raises:
+            ValueError:
+                If the registry refuses the session key as a partition name.
+            PartitionAlreadyExistsError:
+                If the session key is taken, by a live or a pending
+                partition.
+            PartitionDeletedError:
+                If the partition is deleted before its reservation is
+                confirmed.
+            PartitionCreateAttemptsExhaustedError:
+                If the registry gave up reserving the session key.
+            Exception:
+                Whatever a store raised while creating the partition.
+
+        """
+
+        async def create_session_record(partition_key: str) -> None:
+            await self._create_or_validate_session_record(
+                partition_key, description=description, user_conf=user_conf
+            )
+
+        partition_manager = await self._partition_manager(create_session_record)
+        await partition_manager.create_partition(session_key)
+
+    async def _create_or_validate_session_record(
+        self,
+        partition_key: str,
+        *,
+        description: str,
+        user_conf: EpisodicMemoryConfPartial | None,
+    ) -> None:
+        """
+        Write a session's record under its partition key, or check the record already stored there.
+
+        Raises:
+            SessionAlreadyExistsError:
+                If a record is already stored and its configuration differs
+                from the one `user_conf` resolves to.
+
+        """
+        session_data_manager = await self._resources.get_session_data_manager()
+        await session_data_manager.create_or_validate_session(
+            session_key=partition_key,
+            configuration={},
+            param=self._episodic_memory_conf(
+                user_conf=user_conf, session_key=partition_key
+            ),
+            description=description,
+            metadata={},
+        )
+
+    def _episodic_memory_conf(
+        self,
+        *,
+        user_conf: EpisodicMemoryConfPartial | None,
+        session_key: str,
+    ) -> EpisodicMemoryConf:
+        """Resolve a session's episodic memory configuration, with all memory disabled on a deployment that disables episodic memory."""
+        if not self._conf.episodic_memory.enabled:
+            return self._disabled_episodic_conf(session_key)
+        return self._with_default_episodic_memory_conf(
+            user_conf=user_conf,
+            session_key=session_key,
+        )
 
     async def get_session(
         self, session_key: str
@@ -451,29 +864,58 @@ class MemMachine:
             The session info, or `None` if it does not exist.
 
         """
+        registration = await self._live_partition(session_key)
+        if registration is None:
+            return None
         session_data_manager = await self._resources.get_session_data_manager()
-        return await session_data_manager.get_session_info(session_key)
+        return await session_data_manager.get_session_info(
+            str(registration.partition_uuid),
+            status=SessionDataManager.SessionStatus.Active,
+        )
 
-    async def _cleanup_semantic_history(
-        self,
-        episode_ids: list[EpisodeIdT],
-    ) -> None:
-        """Remove semantic history and citations for the given episode IDs."""
+    async def find_session(self, session_key: str) -> FoundSession | None:
+        """
+        Find the session registered under a session key, live or pending.
+
+        Args:
+            session_key: Unique identifier for the session.
+
+        Returns:
+            The session, or `None` if no session has the session key. A live
+            session always has its info.
+
+        """
+        partition_manager = await self._partition_manager()
         try:
-            semantic_service = await self._resources.get_semantic_service()
-        except ResourceNotReadyError:
-            logger.exception(
-                "Semantic service not ready during history cleanup; "
-                "skipping cleanup for episode IDs %s",
-                episode_ids,
-            )
-            return
-
-        await semantic_service.delete_history(episode_ids)
+            registration = await partition_manager.resolve_partition(session_key)
+        except ValueError:
+            return None
+        except PartitionPendingError as err:
+            partition_uuid, live = err.partition_uuid, False
+        else:
+            if registration is None:
+                return None
+            partition_uuid, live = registration.partition_uuid, True
+        session_data_manager = await self._resources.get_session_data_manager()
+        info = await session_data_manager.get_session_info(
+            str(partition_uuid),
+            status=SessionDataManager.SessionStatus.Active,
+        )
+        return FoundSession(live=live, info=info)
 
     async def delete_session(self, session_data: SessionData) -> None:
         """
-        Delete all data associated with a session.
+        Delete a session.
+
+        For a live session, when semantic storage is configured, the
+        features of the project's default semantic set and of the
+        organization's default semantic set are deleted first. The partition
+        the session key resolved to, pending or live, is then unregistered
+        by its UUID, in one transaction: once this returns, that partition is
+        unreachable. A partition registered under the session key after
+        another request deleted the resolved one is a different session's
+        and stays. The data stored under the partition key is deleted
+        afterward, by the namespace's purge rounds.
 
         Args:
             session_data: Session context providing the session key.
@@ -483,72 +925,64 @@ class MemMachine:
 
         Raises:
             SessionNotFoundError: If the session does not exist.
+            Exception:
+                Whatever semantic storage raised while deleting the features,
+                in which case the session stays registered.
 
         """
-        session = await self.get_session(session_data.session_key)
-        if session is None:
-            raise SessionNotFoundError(session_data.session_key)
-
-        async def _delete_episode_store() -> None:
-            episode_store = await self._resources.get_episode_storage()
-            session_filter = FilterComparison(
-                field="session_key",
-                op="=",
-                value=session_data.session_key,
+        partition_manager = await self._partition_manager()
+        try:
+            registration = await partition_manager.resolve_partition(
+                session_data.session_key
             )
-            while True:
-                episode_ids = await episode_store.get_episode_ids(
-                    filter_expr=session_filter,
-                    page_size=EPISODE_DELETE_BATCH_SIZE,
+        except ValueError as err:
+            raise SessionNotFoundError(session_data.session_key) from err
+        except PartitionPendingError as err:
+            # No episode was added to a pending partition, so semantic memory
+            # extracted no features from it.
+            partition_uuid = err.partition_uuid
+        else:
+            if registration is None:
+                raise SessionNotFoundError(session_data.session_key)
+            partition_uuid = registration.partition_uuid
+            semantic_storage = await self._semantic_deletion_storage()
+            if semantic_storage is not None:
+                await self._delete_session_semantic_memory(
+                    session_data, semantic_storage
                 )
-                if not episode_ids:
-                    break
-                await self._cleanup_semantic_history(episode_ids)
-                await episode_store.delete_episodes(episode_ids)
+        await partition_manager.delete_partition_uuid(partition_uuid)
 
-        async def _delete_episodic_memory() -> None:
-            episodic_memory_manager = (
-                await self._resources.get_episodic_memory_manager()
-            )
-
-            await episodic_memory_manager.delete_episodic_session(
-                session_key=session_data.session_key
-            )
-
-        async def _delete_semantic_memory() -> None:
-            semantic_memory_manager = (
-                await self._resources.get_semantic_session_manager()
-            )
-            await semantic_memory_manager.delete_feature_set(
-                session_data=session_data,
-            )
-
-        tasks = [_delete_episode_store()]
-        if self._conf.episodic_memory.enabled:
-            tasks.append(_delete_episodic_memory())
-        if self._conf.semantic_memory.enabled:
-            tasks.append(_delete_semantic_memory())
-
-        await asyncio.gather(*tasks)
-
-    async def search_sessions(
-        self,
-        search_filter: FilterExpr | None = None,
-    ) -> list[str]:
+    async def search_sessions(self, prefix: str = "") -> list[ListedPartition]:
         """
-        List session keys matching a filter.
+        List the sessions, pending and live, whose session keys start with a prefix.
+
+        The sessions are read from the registry in calls of up to
+        `_SESSION_LIST_PAGE_SIZE` sessions, so a session created or deleted
+        while this runs may or may not be returned.
 
         Args:
-            search_filter: Optional property filter expression.
+            prefix: Only sessions whose session keys start with this string
+                are returned.
 
         Returns:
-            Session keys matching the filter.
+            One `ListedPartition` for each session, in ascending order of
+            the session keys' UTF-8 bytes.
+
+        Raises:
+            ValueError: If the registry refuses the prefix.
 
         """
-        session_data_manager = await self._resources.get_session_data_manager()
-        return await session_data_manager.get_sessions(
-            filters=to_property_filter(search_filter)
-        )
+        partition_manager = await self._partition_manager()
+        sessions: list[ListedPartition] = []
+        after: str | None = None
+        while True:
+            page = await partition_manager.list_partitions(
+                prefix=prefix, after=after, limit=_SESSION_LIST_PAGE_SIZE
+            )
+            sessions.extend(page)
+            if len(page) < _SESSION_LIST_PAGE_SIZE:
+                return sessions
+            after = page[-1].partition_name
 
     async def update_session_episodic_config(
         self,
@@ -573,13 +1007,17 @@ class MemMachine:
             SessionNotFoundError: If the session does not exist.
 
         """
+        registration = await self._live_partition(session_key)
+        if registration is None:
+            raise SessionNotFoundError(session_key)
         session_data_manager = await self._resources.get_session_data_manager()
         await session_data_manager.update_session_episodic_config(
-            session_key=session_key,
+            session_key=str(registration.partition_uuid),
             enabled=enabled,
             long_term_memory_enabled=long_term_memory_enabled,
             short_term_memory_enabled=short_term_memory_enabled,
         )
+        await self._require_live_partition(registration, session_key)
 
     @staticmethod
     def _merge_filter_exprs(
@@ -603,13 +1041,38 @@ class MemMachine:
             return left
         return FilterAnd(left=left, right=right)
 
+    def _should_dispatch_to_semantic_memory(
+        self, target_memories: list[MemoryType]
+    ) -> bool:
+        """
+        Report whether a request should reach semantic memory.
+
+        Requests default `target_memories` to every memory type, so the type
+        list alone says nothing about whether semantic memory is configured.
+        Dispatching on it while semantic memory is disabled reaches a backend
+        whose required fields are legally unset and raises
+        `ResourceNotReadyError`; skip it instead, as the startup and shutdown
+        paths already do.
+
+        Args:
+            target_memories: Memory types this request asked for.
+
+        Returns:
+            `True` when semantic memory is both requested and enabled.
+
+        """
+        return (
+            MemoryType.Semantic in target_memories
+            and self._conf.semantic_memory.enabled
+        )
+
     async def add_episodes(
         self,
         session_data: InstanceOf[SessionData],
         episode_entries: list[EpisodeEntry],
         *,
         target_memories: list[MemoryType] = ALL_MEMORY_TYPES,
-    ) -> list[EpisodeIdT]:
+    ) -> list[UUID]:
         """
         Append episodes to storage and selected memory backends.
 
@@ -621,42 +1084,106 @@ class MemMachine:
         Returns:
             IDs of the created episodes.
 
+        Raises:
+            ValueError:
+                If an entry's metadata holds a key that is not a legal user
+                property key (`validate_user_property_key`), before any store
+                is written, or if the registry refuses the session key as a
+                partition name.
+            PartitionPendingError:
+                If the session's partition stays pending under another
+                creation.
+            PartitionCreateAttemptsExhaustedError:
+                If getting or creating the session's partition made no
+                progress.
+            SessionNotFoundError:
+                If the session was deleted while the episodes were added.
+
         """
         episode_storage = await self._resources.get_episode_storage()
-        episodes = await episode_storage.add_episodes(
-            session_data.session_key,
-            episode_entries,
-        )
+        if not episode_entries:
+            return []
+        for entry in episode_entries:
+            for key in entry.metadata or {}:
+                validate_user_property_key(key)
+        registration = await self._get_or_create_partition(session_data.session_key)
+        partition_key = str(registration.partition_uuid)
+        created_at = datetime.now(UTC)
+        # UUID order preserves input order within a batch when timestamps tie.
+        batch_ids = sorted(uuid4() for _ in episode_entries)
+        episode_entries = [
+            entry.model_copy(
+                update={
+                    "created_at": entry.created_at or created_at,
+                    "uid": batch_ids[index],
+                }
+            )
+            for index, entry in enumerate(episode_entries)
+        ]
+        episodes = [
+            Episode(
+                session_key=partition_key,
+                metadata=entry.metadata or None,
+                **entry.model_dump(exclude_none=True, exclude={"metadata"}),
+            )
+            for entry in episode_entries
+        ]
         episode_ids = [e.uid for e in episodes]
 
-        tasks = []
+        episodic_memory_manager = None
+        semantic_session_manager = None
 
         if MemoryType.Episodic in target_memories:
             episodic_memory_manager = (
                 await self._resources.get_episodic_memory_manager()
             )
-            async with episodic_memory_manager.open_or_create_episodic_memory(
-                session_key=session_data.session_key,
-                description="",
-                episodic_memory_config=self._with_default_episodic_memory_conf(
-                    session_key=session_data.session_key
-                ),
-                metadata={},
-            ) as episodic_session:
-                tasks.append(episodic_session.add_memory_episodes(episodes))
 
-        if MemoryType.Semantic in target_memories:
+            async def add_to_episodic_memory() -> None:
+                async with episodic_memory_manager.open_or_create_episodic_memory(
+                    session_key=partition_key,
+                    description="",
+                    episodic_memory_config=self._with_default_episodic_memory_conf(
+                        session_key=partition_key
+                    ),
+                    metadata={},
+                ) as episodic_session:
+                    await episodic_session.add_memory_episodes(episodes)
+
+        if self._should_dispatch_to_semantic_memory(target_memories):
             semantic_session_manager = (
                 await self._resources.get_semantic_session_manager()
             )
+
+        tasks: list[Coroutine[Any, Any, object]] = [
+            episode_storage.add_episodes(
+                partition_key,
+                episode_entries,
+            )
+        ]
+        task_names = ["episode storage"]
+
+        if episodic_memory_manager is not None:
+            tasks.append(add_to_episodic_memory())
+            task_names.append("episodic memory")
+
+        if semantic_session_manager is not None:
             tasks.append(
                 semantic_session_manager.add_message(
                     episodes=episodes,
                     session_data=session_data,
                 )
             )
+            task_names.append("semantic memory")
 
-        await asyncio.gather(*tasks)
+        # TODO(#1738): Track write intent so partial failures across these
+        # parallel backends can be detected and repaired.
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        _raise_add_episode_errors(task_names, results, episode_ids)
+        # If the session was deleted while the episodes were being written,
+        # the episodes are stored under the deleted partition's key, where no
+        # request reads them, and the purge deletes them.
+        await self._require_live_partition(registration, session_data.session_key)
+
         return episode_ids
 
     class SearchResponse(BaseModel):
@@ -693,12 +1220,17 @@ class MemMachine:
 
         """
         episodic_memory_manager = await self._resources.get_episodic_memory_manager()
+        # Resolved first so that a search the configuration refuses, such as
+        # one on a deployment with episodic memory disabled, creates nothing.
+        self._with_default_episodic_memory_conf(session_key=session_data.session_key)
+        registration = await self._get_or_create_partition(session_data.session_key)
+        partition_key = str(registration.partition_uuid)
 
         async with episodic_memory_manager.open_or_create_episodic_memory(
-            session_key=session_data.session_key,
+            session_key=partition_key,
             description="",
             episodic_memory_config=self._with_default_episodic_memory_conf(
-                session_key=session_data.session_key
+                session_key=partition_key
             ),
             metadata={},
         ) as episodic_session:
@@ -920,7 +1452,7 @@ class MemMachine:
                 )
             )
 
-        if MemoryType.Semantic in target_memories:
+        if self._should_dispatch_to_semantic_memory(target_memories):
             semantic_session = await self._resources.get_semantic_session_manager()
 
             async def _collect_semantic_results() -> list[SemanticFeature]:
@@ -977,27 +1509,34 @@ class MemMachine:
 
         episodic_task: Task | None = None
         semantic_task: Task | None = None
+        episodic_result: list[Episode] | None = None
 
         if MemoryType.Episodic in target_memories:
             episode_storage = await self._resources.get_episode_storage()
-            session_filter = FilterComparison(
-                field="session_key",
-                op="=",
-                value=session_data.session_key,
-            )
-            combined_filter = self._merge_filter_exprs(
-                session_filter,
-                search_filter_expr,
-            )
-            episodic_task = asyncio.create_task(
-                episode_storage.get_episode_messages(
-                    page_size=page_size,
-                    page_num=page_num,
-                    filter_expr=combined_filter,
+            registration = await self._live_partition(session_data.session_key)
+            if registration is None:
+                # No live session has the session key, so there are no
+                # episodes to return.
+                episodic_result = []
+            else:
+                session_filter = FilterComparison(
+                    field="session_key",
+                    op="=",
+                    value=str(registration.partition_uuid),
                 )
-            )
+                combined_filter = self._merge_filter_exprs(
+                    session_filter,
+                    search_filter_expr,
+                )
+                episodic_task = asyncio.create_task(
+                    episode_storage.get_episode_messages(
+                        page_size=page_size,
+                        page_num=page_num,
+                        filter_expr=combined_filter,
+                    )
+                )
 
-        if MemoryType.Semantic in target_memories:
+        if self._should_dispatch_to_semantic_memory(target_memories):
             semantic_session = await self._resources.get_semantic_session_manager()
 
             async def _collect_semantic_results() -> list[SemanticFeature]:
@@ -1014,7 +1553,8 @@ class MemMachine:
 
             semantic_task = asyncio.create_task(_collect_semantic_results())
 
-        episodic_result = await episodic_task if episodic_task else None
+        if episodic_task is not None:
+            episodic_result = await episodic_task
         semantic_result = await semantic_task if semantic_task else None
 
         return MemMachine.ListResults(
@@ -1039,15 +1579,17 @@ class MemMachine:
             Number of episodes matching the filter.
 
         """
+        search_filter_expr = parse_filter(search_filter) if search_filter else None
         episode_storage = await self._resources.get_episode_storage()
+        registration = await self._live_partition(session_data.session_key)
+        if registration is None:
+            return 0
 
         session_filter = FilterComparison(
             field="session_key",
             op="=",
-            value=session_data.session_key,
+            value=str(registration.partition_uuid),
         )
-
-        search_filter_expr = parse_filter(search_filter) if search_filter else None
         combined_filter = self._merge_filter_exprs(session_filter, search_filter_expr)
 
         return await episode_storage.get_episode_messages_count(
@@ -1056,51 +1598,63 @@ class MemMachine:
 
     async def delete_episodes(
         self,
-        episode_ids: list[EpisodeIdT],
-        session_data: InstanceOf[SessionData] | None = None,
+        episode_ids: list[UUID],
+        session_data: InstanceOf[SessionData],
     ) -> None:
         """
         Delete episodes from storage and memory backends.
 
         Args:
             episode_ids: IDs of episodes to delete.
-            session_data: Optional session context for episodic memory deletion.
+            session_data: Session context used to verify episode ownership and
+                delete from episodic memory.
 
         Returns:
             None.
 
         """
-        episode_storage = await self._resources.get_episode_storage()
-        semantic_service = await self._resources.get_semantic_service()
+        if session_data is None:
+            raise ValueError("session_data is required")
 
+        episode_storage = await self._resources.get_episode_storage()
         tasks: list[Coroutine[Any, Any, Any]] = []
 
-        if session_data is not None:
-            episodic_memory_manager = (
-                await self._resources.get_episodic_memory_manager()
-            )
-            async with episodic_memory_manager.open_episodic_memory(
-                session_data.session_key
-            ) as episodic_session:
-                t = episodic_session.delete_episodes(episode_ids)
-                tasks.append(t)
+        registration = await self._live_partition(session_data.session_key)
+        partition_key = (
+            str(registration.partition_uuid) if registration is not None else None
+        )
+        episodes = await episode_storage.get_episodes(episode_ids)
+        for episode in episodes:
+            if episode.session_key != partition_key:
+                raise ResourceNotFoundError(
+                    f"Episode '{episode.uid}' was not found in this session."
+                )
+        if partition_key is None:
+            return
+
+        semantic_storage = await self._semantic_deletion_storage()
+        if semantic_storage is not None:
+            # First, so a failure leaves the episodes in place for a retry.
+            await semantic_storage.delete_history(episode_ids)
+
+        episodic_memory_manager = await self._resources.get_episodic_memory_manager()
+
+        async def delete_from_episodic_memory() -> None:
+            try:
+                async with episodic_memory_manager.open_episodic_memory(
+                    partition_key
+                ) as episodic_session:
+                    await episodic_session.delete_episodes(episode_ids)
+            except SessionNotFoundError:
+                logger.debug(
+                    "No episodic session for %s during idempotent delete",
+                    session_data.session_key,
+                )
+
+        tasks.append(delete_from_episodic_memory())
 
         tasks.append(episode_storage.delete_episodes(episode_ids))
-        tasks.append(semantic_service.delete_history(episode_ids))
         await asyncio.gather(*tasks)
-
-    async def _cleanup_semantic_history(self, episode_ids: list[str]) -> None:
-        """Delete semantic history entries for the given episode IDs.
-
-        Args:
-            episode_ids: IDs of episodes whose semantic history should be removed.
-
-        Returns:
-            None.
-
-        """
-        semantic_service = await self._resources.get_semantic_service()
-        await semantic_service.delete_history(episode_ids)
 
     async def delete_features(
         self,
@@ -1128,7 +1682,7 @@ class MemMachine:
         feature: str,
         value: str,
         feature_metadata: dict[str, JsonValue] | None = None,
-        citations: list[EpisodeIdT] | None = None,
+        citations: list[UUID] | None = None,
     ) -> FeatureIdT:
         """
         Add a semantic feature to the current semantic set.
@@ -1595,3 +2149,21 @@ class MemMachine:
             tg.create_task(semantic_storage.delete_all())
             tg.create_task(semantic_config_storage.delete_all())
             tg.create_task(episodic_store.delete_all())
+
+
+async def prepare_memmachine_partition_registry(
+    resource_manager: ResourceManagerImpl,
+) -> None:
+    """
+    Create the tables of the registry of MemMachine's partition namespace.
+
+    Run it before any server starts, while no server is using the database
+    that the `session_manager` configuration names.
+    """
+    session_manager = resource_manager.config.session_manager
+    partition_registry = await resource_manager.build_partition_registry(
+        session_manager.database,
+        partition_namespace=_PARTITION_NAMESPACE,
+        tombstone_retention_seconds=session_manager.tombstone_retention_seconds,
+    )
+    await partition_registry.prepare()

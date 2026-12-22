@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
+from uuid import UUID
 
 from pydantic import AwareDatetime
 
 from memmachine_server.common.episode_store.episode_model import (
     Episode,
     EpisodeEntry,
-    EpisodeIdT,
 )
 from memmachine_server.common.episode_store.episode_storage import EpisodeStorage
 from memmachine_server.common.filter.filter_parser import Comparison, FilterExpr
@@ -49,6 +49,9 @@ class CountCachingEpisodeStorage(EpisodeStorage):
         self._count_cache: dict[str, _CacheEntry] = {}
         self._lock = asyncio.Lock()
 
+    async def prepare(self) -> None:
+        await self._wrapped.prepare()
+
     async def startup(self) -> None:
         await self._wrapped.startup()
 
@@ -74,9 +77,15 @@ class CountCachingEpisodeStorage(EpisodeStorage):
 
     async def get_episode(
         self,
-        episode_id: EpisodeIdT,
+        episode_id: UUID,
     ) -> Episode | None:
         return await self._wrapped.get_episode(episode_id)
+
+    async def get_episodes(
+        self,
+        episode_ids: Iterable[UUID],
+    ) -> list[Episode]:
+        return await self._wrapped.get_episodes(episode_ids)
 
     async def get_episode_messages(
         self,
@@ -100,7 +109,7 @@ class CountCachingEpisodeStorage(EpisodeStorage):
         *,
         page_size: int,
         filter_expr: FilterExpr | None = None,
-    ) -> list[EpisodeIdT]:
+    ) -> list[UUID]:
         return await self._wrapped.get_episode_ids(
             page_size=page_size,
             filter_expr=filter_expr,
@@ -120,8 +129,6 @@ class CountCachingEpisodeStorage(EpisodeStorage):
         )
 
         if searching_only_session_key:
-            session_key = cast(str, session_key)
-
             async with self._lock:
                 entry = self._count_cache.get(session_key)
                 if entry is not None:
@@ -134,8 +141,6 @@ class CountCachingEpisodeStorage(EpisodeStorage):
         )
 
         if searching_only_session_key:
-            session_key = cast(str, session_key)
-
             async with self._lock:
                 self._count_cache[session_key] = _CacheEntry(
                     count=count,
@@ -145,7 +150,7 @@ class CountCachingEpisodeStorage(EpisodeStorage):
 
     async def delete_episodes(
         self,
-        episode_ids: list[EpisodeIdT],
+        episode_ids: list[UUID],
     ) -> None:
         await self._wrapped.delete_episodes(episode_ids)
         await self._clear_cache()

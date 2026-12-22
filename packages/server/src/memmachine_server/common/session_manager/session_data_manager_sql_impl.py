@@ -8,6 +8,7 @@ from typing import Annotated, Any
 from pydantic import JsonValue
 from sqlalchemy import (
     JSON,
+    Connection,
     ForeignKeyConstraint,
     Integer,
     PrimaryKeyConstraint,
@@ -21,7 +22,9 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -36,12 +39,19 @@ from memmachine_server.common.errors import (
     SessionAlreadyExistsError,
     SessionNotFoundError,
 )
+from memmachine_server.common.metrics_factory import (
+    MetricsFactory,
+    OperationTracker,
+    timed,
+)
 from memmachine_server.common.session_manager.session_data_manager import (
     SessionDataManager,
 )
-
+from memmachine_server.common.sql import write_session
 
 # Base class for declarative class definitions
+
+
 class Base(DeclarativeBase):  # pylint: disable=too-few-public-methods
     """Base class for declarative class definitions."""
 
@@ -67,6 +77,9 @@ class SessionDataManagerSQL(SessionDataManager):
         param_data: Mapped[JSONColumn]
         description: Mapped[StringColumn]
         user_metadata: Mapped[JSONColumn]
+        status: Mapped[str] = mapped_column(
+            String, default="active", server_default=text("'active'")
+        )
         __table_args__ = (PrimaryKeyConstraint("session_key"),)
         short_term_memory_data = relationship(
             "ShortTermMemoryData",
@@ -87,9 +100,18 @@ class SessionDataManagerSQL(SessionDataManager):
             ForeignKeyConstraint(["session_key"], ["sessions.session_key"]),
         )
 
-    def __init__(self, engine: AsyncEngine, schema: str | None = None) -> None:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        schema: str | None = None,
+        metrics_factory: MetricsFactory | None = None,
+    ) -> None:
         """Initialize with an async engine and optional schema."""
         self._engine = engine
+        self._tracker = OperationTracker(
+            metrics_factory,
+            prefix="session_store_sqlalchemy",
+        )
         self._async_session = async_sessionmaker(
             bind=self._engine,
             expire_on_commit=False,
@@ -98,10 +120,22 @@ class SessionDataManagerSQL(SessionDataManager):
             for table in Base.metadata.tables.values():
                 table.schema = schema
 
-    async def create_tables(self) -> None:
-        """Create the necessary tables in the database."""
+    def _check_status_column(self, conn: Connection) -> bool:
+        inspector = inspect(conn)
+        assert inspector is not None
 
-        def _check_migration_needed(conn: AsyncConnection) -> bool:
+        schema = self.SessionConfig.__table__.schema
+        table_name = "sessions"
+        table_names = inspector.get_table_names(schema=schema)
+        if table_name not in table_names:
+            return False
+        columns = inspector.get_columns(table_name, schema=schema)
+        return all(column["name"] != "status" for column in columns)
+
+    async def prepare(self) -> None:
+        """Create the session tables, converting older ones: pickled parameters to JSON, and a missing status column added."""
+
+        def _check_pickle_migration_needed(conn: Connection) -> bool:
             inspector = inspect(conn)
             assert inspector is not None
 
@@ -117,9 +151,14 @@ class SessionDataManagerSQL(SessionDataManager):
             return False
 
         async with self._engine.begin() as conn:
-            if await conn.run_sync(_check_migration_needed):
-                await self._migrate_pickle_to_json()
-                return
+            pickle_needed = await conn.run_sync(_check_pickle_migration_needed)
+            status_needed = await conn.run_sync(self._check_status_column)
+        if pickle_needed:
+            await self._migrate_pickle_to_json()
+        if status_needed:
+            await self._add_status_column()
+
+        async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
     async def drop_tables(self) -> None:
@@ -179,7 +218,20 @@ class SessionDataManagerSQL(SessionDataManager):
                 text(f"ALTER TABLE {table_name} DROP COLUMN param_data_blob")
             )
 
-    async def create_new_session(
+    async def _add_status_column(self) -> None:
+        """Add status column to sessions table."""
+        schema = self.SessionConfig.__table__.schema
+        table_name = f"{schema}.sessions" if schema else "sessions"
+
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    f"ALTER TABLE {table_name} ADD COLUMN status VARCHAR DEFAULT 'active'"
+                )
+            )
+
+    @timed("create_or_validate_session")
+    async def create_or_validate_session(
         self,
         session_key: str,
         configuration: dict[str, JsonValue],
@@ -187,50 +239,90 @@ class SessionDataManagerSQL(SessionDataManager):
         description: str,
         metadata: dict[str, JsonValue],
     ) -> None:
-        """Create a new session entry in the database."""
-        if hasattr(param, "model_dump"):
-            param_data = param.model_dump(mode="json")
-        elif hasattr(param, "dict"):
-            param_data = param.dict()
-        else:
-            param_data = param.__dict__
+        """Create a session, or accept an existing one with matching data."""
+        param_data = param.model_dump(mode="json")
 
-        async with self._async_session() as dbsession:
-            # Query for an existing session with the same ID
-            sessions = await dbsession.execute(
-                select(self.SessionConfig).where(
+        for _ in range(3):
+            async with write_session(self._async_session) as dbsession:
+                query = select(self.SessionConfig).where(
                     self.SessionConfig.session_key == session_key,
-                ),
-            )
-            session = sessions.first()
-            if session is not None:
+                )
+                session = (await dbsession.execute(query)).scalars().first()
+                if session is None:
+                    values = {
+                        "session_key": session_key,
+                        "timestamp": int(os.times()[4]),
+                        "configuration": configuration,
+                        "param_data": param_data,
+                        "description": description,
+                        "user_metadata": metadata,
+                    }
+                    if self._engine.dialect.name == "sqlite":
+                        statement = sqlite_insert(self.SessionConfig).values(**values)
+                    else:
+                        statement = pg_insert(self.SessionConfig).values(**values)
+                    inserted_key = (
+                        await dbsession.execute(
+                            statement.on_conflict_do_nothing(
+                                index_elements=["session_key"]
+                            ).returning(self.SessionConfig.session_key)
+                        )
+                    ).scalar_one_or_none()
+                    if inserted_key is not None:
+                        return
+                    session = (await dbsession.execute(query)).scalars().first()
+                    if session is None:
+                        # The conflicting row was deleted before our re-read.
+                        continue
+
+                if (
+                    session.configuration == configuration
+                    and session.param_data == param_data
+                    and session.user_metadata == metadata
+                ):
+                    return
                 raise SessionAlreadyExistsError(session_key)
-            # create a new entry
-            new_session = self.SessionConfig(
-                session_key=session_key,
-                timestamp=int(os.times()[4]),
-                configuration=configuration,
-                param_data=param_data,
-                description=description,
-                user_metadata=metadata,
+        raise RuntimeError(f"Session '{session_key}' changed during creation")
+
+    @timed("update_session_status")
+    async def update_session_status(
+        self,
+        session_key: str,
+        status: str,
+    ) -> None:
+        """Update the status of a session."""
+        async with write_session(self._async_session) as dbsession:
+            row = await dbsession.get(self.SessionConfig, session_key)
+            if row is None:
+                raise SessionNotFoundError(session_key)
+            row.status = status
+
+    async def get_sessions_by_status(
+        self,
+        status: str,
+    ) -> list[str]:
+        """Get a list of session keys by status."""
+        async with self._async_session() as dbsession:
+            stmt = select(self.SessionConfig.session_key).where(
+                self.SessionConfig.status == status
             )
-            dbsession.add(new_session)
-            await dbsession.commit()
+            sessions = await dbsession.execute(stmt)
+            return list(sessions.scalars().all())
 
     async def delete_session(self, session_key: str) -> None:
         """Delete a session and its related data from the database."""
-        async with self._async_session() as dbsession:
+        async with write_session(self._async_session) as dbsession:
             # Query for an existing session with the same ID
             row = await dbsession.get(self.SessionConfig, session_key)
             if row is None:
                 raise SessionNotFoundError(session_key)
             await dbsession.delete(row)
-            await dbsession.commit()
-            return
 
+    @timed("get_session_info")
     async def get_session_info(
         self,
         session_key: str,
+        status: SessionDataManager.SessionStatus | None = None,
     ) -> SessionDataManager.SessionInfo | None:
         """Retrieve a session's configuration, metadata, and params."""
         async with self._async_session() as dbsession:
@@ -242,6 +334,8 @@ class SessionDataManagerSQL(SessionDataManager):
             session = sessions.scalars().first()
             if session is None:
                 return None
+            if status is not None and session.status != status:
+                return None
             param = EpisodicMemoryConf(**session.param_data)
 
             return SessionDataManager.SessionInfo(
@@ -249,6 +343,7 @@ class SessionDataManagerSQL(SessionDataManager):
                 description=session.description,
                 user_metadata=session.user_metadata,
                 episode_memory_conf=param,
+                status=session.status,
             )
 
     def _json_contains(
@@ -275,23 +370,27 @@ class SessionDataManagerSQL(SessionDataManager):
             f"json_contains not supported for dialect '{self._engine.dialect.name}'",
         )
 
+    @timed("get_sessions")
     async def get_sessions(
         self,
         filters: dict[str, PropertyValue | None] | None = None,
+        status: SessionDataManager.SessionStatus | None = None,
     ) -> list[str]:
-        """Retrieve session keys, optionally filtered by metadata."""
-        if filters is None:
-            stmt = select(self.SessionConfig.session_key)
-        else:
-            stmt = select(self.SessionConfig.session_key).where(
+        """Retrieve session keys, optionally filtered by metadata and status."""
+        stmt = select(self.SessionConfig.session_key)
+        if filters is not None:
+            stmt = stmt.where(
                 self._json_contains(
                     self.SessionConfig.user_metadata.property.columns[0], filters
                 ),
             )
+        if status is not None:
+            stmt = stmt.where(self.SessionConfig.status == status)
         async with self._async_session() as dbsession:
             sessions = await dbsession.execute(stmt)
             return list(sessions.scalars().all())
 
+    @timed("save_short_term_memory")
     async def save_short_term_memory(
         self,
         session_key: str,
@@ -300,7 +399,7 @@ class SessionDataManagerSQL(SessionDataManager):
         episode_num: int,
     ) -> None:
         """Save or update short-term memory data for a session."""
-        async with self._async_session() as dbsession:
+        async with write_session(self._async_session) as dbsession:
             # Query for an existing session with the same ID
             sessions = await dbsession.execute(
                 select(self.SessionConfig).where(
@@ -337,8 +436,8 @@ class SessionDataManagerSQL(SessionDataManager):
                     timestamp=int(os.times()[4]),
                 )
                 await dbsession.execute(insert_stmt)
-            await dbsession.commit()
 
+    @timed("get_short_term_memory")
     async def get_short_term_memory(self, session_key: str) -> tuple[str, int, int]:
         """Retrieve the short-term memory data for a session."""
         async with self._async_session() as dbsession:
@@ -371,12 +470,14 @@ class SessionDataManagerSQL(SessionDataManager):
         short_term_memory_enabled: bool | None = None,
     ) -> None:
         """Update episodic memory configuration flags for a session."""
-        async with self._async_session() as dbsession:
-            # Query for the existing session
+        async with write_session(self._async_session) as dbsession:
+            # Read under the row lock (on SQLite, under the write lock the
+            # transaction holds), so a concurrent update of other flags waits
+            # instead of being overwritten with the flags read here.
             sessions = await dbsession.execute(
-                select(self.SessionConfig).where(
-                    self.SessionConfig.session_key == session_key,
-                ),
+                select(self.SessionConfig)
+                .where(self.SessionConfig.session_key == session_key)
+                .with_for_update(),
             )
             session = sessions.scalars().first()
             if session is None:
@@ -399,4 +500,3 @@ class SessionDataManagerSQL(SessionDataManager):
                 .values(param_data=param_data)
             )
             await dbsession.execute(update_stmt)
-            await dbsession.commit()

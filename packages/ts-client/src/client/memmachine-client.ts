@@ -1,10 +1,23 @@
-import axios, { type AxiosInstance } from 'axios'
+import axios, { type AxiosError, type AxiosInstance } from 'axios'
 import axiosRetry from 'axios-retry'
 
 import { handleAPIError } from '@/errors'
 import { MemMachineProject, type Project, type ProjectContext } from '@/project'
 import { VERSION } from '@/version'
 import type { ClientOptions, HealthStatus } from './memmachine-client.types'
+
+function hasProxyEnv(): boolean {
+  if (typeof process === 'undefined' || !process.env) return false
+  const { HTTPS_PROXY, HTTP_PROXY, https_proxy, http_proxy } = process.env
+  return Boolean(HTTPS_PROXY || HTTP_PROXY || https_proxy || http_proxy)
+}
+
+function shouldRetry(error: AxiosError): boolean {
+  return (
+    axiosRetry.isNetworkOrIdempotentRequestError(error) ||
+    (typeof error?.response?.status === 'number' && [429, 500, 502, 503, 504].includes(error.response.status))
+  )
+}
 
 /**
  * Main API client for interacting with the MemMachine RESTful service.
@@ -34,7 +47,7 @@ import type { ClientOptions, HealthStatus } from './memmachine-client.types'
  *   const memory = project.memory()
  *   console.log(memory.getContext())
  *
- *   const projects = await client.getProjects()
+ *   const projects = await client.getProjects('your_org_id')
  *   console.dir(projects, { depth: null })
  *
  *   const metrics = await client.getMetrics()
@@ -53,7 +66,7 @@ export class MemMachineClient {
   client: AxiosInstance
 
   constructor(options?: ClientOptions) {
-    const { base_url = 'https://api.memmachine.ai/v2', api_key, timeout, max_retries } = options ?? {}
+    const { base_url = 'https://api.memmachine.ai/v2', api_key, timeout, max_retries, adapter } = options ?? {}
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -63,19 +76,19 @@ export class MemMachineClient {
       headers['Authorization'] = `Bearer ${api_key}`
     }
 
+    const resolvedAdapter = adapter ?? (hasProxyEnv() ? 'fetch' : undefined)
+
     this.client = axios.create({
       baseURL: base_url,
       headers,
-      timeout: timeout ?? 60000
+      timeout: timeout ?? 60000,
+      ...(resolvedAdapter ? { adapter: resolvedAdapter } : {})
     })
 
     axiosRetry(this.client, {
       retries: max_retries ?? 3,
       retryDelay: (retryCount, error) => axiosRetry.exponentialDelay(retryCount, error, 1000),
-      retryCondition: error =>
-        axiosRetry.isNetworkOrIdempotentRequestError(error) ||
-        (typeof error?.response?.status === 'number' &&
-          [429, 500, 502, 503, 504].includes(error.response.status))
+      retryCondition: shouldRetry
     })
   }
 
@@ -90,14 +103,15 @@ export class MemMachineClient {
   }
 
   /**
-   * Retrieves a list of all projects accessible to the client.
+   * Retrieves projects belonging to an organization.
    *
+   * @param orgId - Organization whose projects to list.
    * @returns A promise that resolves to an array of Project objects.
    * @throws {@link MemMachineAPIError} if the request fails.
    */
-  async getProjects(): Promise<Project[]> {
+  async getProjects(orgId: string): Promise<Project[]> {
     try {
-      const response = await this.client.post('/projects/list')
+      const response = await this.client.post('/projects/list', { org_id: orgId })
       return response.data
     } catch (error: unknown) {
       handleAPIError(error, 'Failed to get projects')
@@ -120,14 +134,30 @@ export class MemMachineClient {
   }
 
   /**
-   * Checks the health status of the MemMachine server.
+   * Checks that the MemMachine server is ready to serve requests.
    *
-   * @returns A promise that resolves to the server status information.
-   * @throws {@link MemMachineAPIError} if the request fails.
+   * Requests `/ready` under the base URL, which checks the databases the
+   * server's memory configuration uses. It resolves while every required
+   * database answers, with status `degraded` when an optional one does not.
+   *
+   * A 503 is not retried. When the MemMachine server answered it, a required
+   * database does not answer, and the error's `body` is the same
+   * {@link HealthStatus} a success gives, with status `unhealthy` and `stores`
+   * naming the database that failed. A proxy in front of the server can answer
+   * 503 with another body.
+   *
+   * @returns A promise that resolves to the server status and the outcome of checking each database.
+   * @throws {@link MemMachineAPIError} if the request fails. When the server answered, the error's
+   *   `status` is the HTTP status code and `body` the parsed response; on a 503, check that
+   *   `body` has a `stores` array before reading it as a {@link HealthStatus}.
    */
   async healthCheck(): Promise<HealthStatus> {
     try {
-      const response = await this.client.get('/health')
+      // /ready answers 503 with the store list; retrying it would only delay
+      // the same answer, so the health check retries every other failure.
+      const response = await this.client.get('/ready', {
+        'axios-retry': { retryCondition: error => error.response?.status !== 503 && shouldRetry(error) }
+      })
       return response.data
     } catch (error: unknown) {
       handleAPIError(error, 'Failed to check health status')

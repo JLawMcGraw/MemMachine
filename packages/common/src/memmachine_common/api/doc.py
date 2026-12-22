@@ -49,6 +49,12 @@ class SpecDoc:
     Optional; defaults to an empty string.
     """
 
+    PROJECT_LIVE = """
+    Whether the project's creation had completed when the project was read.
+
+    A project that is not live is pending, and `projects/delete` deletes it.
+    """
+
     PROJECT_CONFIG = """
     Configuration settings associated with this project.
 
@@ -72,6 +78,8 @@ class SpecDoc:
     - Must refer to an embedder model defined in the system configuration.
     - If set to an empty string (default), the globally configured embedder will
       be used.
+    - Applies to the declarative backend only: an event-backed project uses the
+      embedder the server configures for event memory.
 
     Embedders generate vector embeddings for text to support semantic search and
     similarity operations.
@@ -98,8 +106,6 @@ class SpecDoc:
     EPISODE_SCORE = "Optional relevance score for the episode."
 
     EPISODE_SESSION_KEY = "Session key associated with the episode."
-
-    EPISODE_SEQUENCE_NUM = "Sequence number within the session."
 
     EPISODE_CONTENT_TYPE = "Content type of the episode."
 
@@ -189,6 +195,9 @@ class SpecDoc:
     MEMORY_METADATA = """
     Additional metadata associated with the message, represented as key-value
     pairs. Optional; defaults to an empty object.
+    Each key is lowercase letters, digits, and underscores, at most 32 bytes,
+    outside the reserved prefix `memmachine_`; a request with another key is
+    refused with 422.
     Retrieval operations may utilize this metadata for filtering.
     Use 'metadata.{key}' to filter based on specific metadata keys.
     """
@@ -207,7 +216,7 @@ class SpecDoc:
     ADD_MEMORY_RESULTS = "The list of results for each added memory message."
 
     TOP_K = """
-    The maximum number of memories to return in the search results.
+    The maximum number of memories to return in the search results; positive.
     """
 
     EXPAND_CONTEXT = """
@@ -230,6 +239,11 @@ class SpecDoc:
     simple query language (e.g., 'metadata.user_id=123') for exact matches.
     Multiple conditions can be combined using AND operators.  The metadata
     fields are prefixed with 'metadata.' to distinguish them from other fields.
+    A datetime field such as 'created_at' compares only with a date() literal
+    (e.g., "created_at > date('2026-01-01T00:00:00Z')"); a quoted string or a
+    number there is rejected as an invalid argument. A text field such as
+    'producer_id' compares only with a quoted string
+    (e.g., "producer_id = '123'"); a number there is rejected the same way.
     """
 
     MEMORY_TYPES = """
@@ -297,6 +311,38 @@ class SpecDoc:
 
     CLIENT_VERSION = """
     The version of the MemMachine client."""
+
+    SERVICE_NAME = """
+    The name of the service, always `memmachine`."""
+
+    HEALTH_STATUS = """
+    `healthy` (200) when every checked store answered, `degraded` (200) when
+    only optional stores failed, and `unhealthy` (503) when a required store
+    failed. Branch on the HTTP status code; the entries in `stores` say which
+    store failed."""
+
+    HEALTH_STORES = """
+    The outcome of checking each database the memory configuration names and
+    each store the server holds a connection to."""
+
+    LIVENESS_STATUS = """
+    Always `alive`: the server answers requests."""
+
+    STORE_NAME = """
+    The name the store is configured under."""
+
+    STORE_KIND = """
+    The kind of database. `sqlite_vector_store` is the SQLite database behind a
+    SQLite vector store."""
+
+    STORE_STATUS = """
+    `ok` when the store answered, `unreachable` when connecting to it or
+    checking it failed, and `timeout` when it did not answer in time."""
+
+    STORE_REQUIRED = """
+    Whether a default add or search, one that names no memory types, on a new
+    project reaches this store. Only a required store that fails turns the
+    answer to 503; an optional one is reported and the answer stays 200."""
 
     RESOURCE_NAME = """
     The unique name/identifier of the resource."""
@@ -445,7 +491,23 @@ class SpecDoc:
 
     SEMANTIC_DATABASE = """
     The ID of the database to use for semantic memory storage.
-    Must reference a database configured in the resources section."""
+    Must reference a database configured in the resources section. Used by
+    legacy semantic storage backends."""
+
+    SEMANTIC_STORAGE_BACKEND = """
+    The storage backend used for semantic memory."""
+
+    SEMANTIC_FEATURE_STORE = """
+    The ID of the relational database resource used to store semantic feature
+    data when the semantic storage backend is `vector_store`."""
+
+    SEMANTIC_VECTOR_COLLECTION = """
+    The ID of the vector store resource used to store semantic feature
+    embeddings when the semantic storage backend is `vector_store`."""
+
+    SEMANTIC_VECTOR_DIMENSIONS = """
+    The vector dimensions used for semantic memory embeddings. If omitted for
+    vector store storage, the configured embedder dimensions are used."""
 
     SEMANTIC_LLM_MODEL = """
     The ID of the language model to use for semantic memory extraction.
@@ -615,8 +677,17 @@ class Examples:
     MEMORY_TYPE_SINGLE: ClassVar[list[str]] = ["episodic", "semantic"]
     PAGE_SIZE: ClassVar[list[int]] = [50, 100]
     PAGE_NUM: ClassVar[list[int]] = [0, 1, 5, 10]
-    EPISODIC_ID: ClassVar[list[str]] = ["123", "345"]
-    EPISODIC_IDS: ClassVar[list[list[str]]] = [["123", "345"], ["23"]]
+    EPISODIC_ID: ClassVar[list[str]] = [
+        "550e8400-e29b-41d4-a716-446655440001",
+        "550e8400-e29b-41d4-a716-446655440002",
+    ]
+    EPISODIC_IDS: ClassVar[list[list[str]]] = [
+        [
+            "550e8400-e29b-41d4-a716-446655440001",
+            "550e8400-e29b-41d4-a716-446655440002",
+        ],
+        ["550e8400-e29b-41d4-a716-446655440003"],
+    ]
     SEMANTIC_ID: ClassVar[list[str]] = ["12", "23"]
     SEMANTIC_IDS: ClassVar[list[list[str]]] = [["123", "345"], ["23"]]
     SEARCH_RESULT_STATUS: ClassVar[list[int]] = [0]
@@ -641,8 +712,11 @@ class RouterDoc:
     knowledge extraction only access data within the same project. No
     cross-project memory access is allowed.
 
-    If a project with the same ID already exists within the organization,
-    the request will fail with an error.
+    If a project with the same ID already exists within the organization
+    with the same configuration, the request succeeds and returns the
+    existing project, with its stored description; the requested description
+    is not applied. If the existing project's configuration differs, or its
+    creation has not completed, the request fails with 409.
 
     Returns the fully resolved project record, including configuration defaults
     applied by the system.
@@ -659,8 +733,11 @@ class RouterDoc:
     other projects is visible or included in any background processing, such as
     memory summarization or knowledge extraction.
 
-    The response includes the project's description and effective configuration.
-    If the project does not exist, a not-found error is returned.
+    The response includes the project's description and effective configuration,
+    and whether the project is live. A project whose creation has not completed
+    is returned with `live` false, with the description and configuration its
+    creation has recorded, or empty ones if it has recorded none yet. If the
+    project does not exist, a not-found error is returned.
     """
 
     GET_EPISODE_COUNT = """
@@ -677,12 +754,12 @@ class RouterDoc:
     """
 
     LIST_PROJECTS = """
-    List all projects.
+    List projects in the specified organization.
 
-    Returns a list of all projects accessible within the system. Each entry
-    contains the project's organization ID and project ID. Identifiers follow
-    the standard rules: no slashes; only letters, numbers, underscores,
-    hyphens, colon, and Unicode characters.
+    Requires `org_id` in the request body. Returns only projects belonging to
+    that organization, each with its `org_id`, `project_id`, and `live`.
+    Identifiers follow the standard rules: no slashes; only letters, numbers,
+    underscores, hyphens, colon, and Unicode characters.
 
     Projects are isolated memory namespaces. Memories (episodes) belong
     exclusively to their project. All project operations, including queries and
@@ -729,7 +806,10 @@ class RouterDoc:
     System returns the top K relevant memories matching the natural language query.
     The result is sorted by timestamp to help with context.
 
-    The filter field allows for filtering based on metadata key-value pairs.
+    The filter field accepts the structured filter expression language.
+    User-defined metadata keys must be referenced with the `m.` or `metadata.` prefix
+    (for example, `m.source = "chat_v3"`). Unknown or unsupported fields are rejected
+    instead of being ignored.
     The set_metadata field scopes semantic memories to matching semantic sets.
     The types field allows specifying which memory types to include in the search.
     """
@@ -740,7 +820,10 @@ class RouterDoc:
     System returns a paginated list of memories stored in the project.
     The page_size and page_num fields control pagination.
 
-    The filter field allows for filtering based on metadata key-value pairs.
+    The filter field accepts the structured filter expression language.
+    User-defined metadata keys must be referenced with the `m.` or `metadata.` prefix
+    (for example, `m.source = "chat_v3"`). Unknown or unsupported fields are rejected
+    instead of being ignored.
     The set_metadata field scopes semantic memories to matching semantic sets.
     The type field allows specifying which memory type to list.
     """
@@ -772,8 +855,49 @@ class RouterDoc:
     METRICS_PROMETHEUS = """
     Expose Prometheus metrics."""
 
-    HEALTH_CHECK = """
-    Health check endpoint to verify server is running."""
+    READINESS_CHECK = """
+    Check that the databases the memory configuration uses answer.
+
+    The server checks each SQL database, Neo4j, NebulaGraph, Qdrant, and
+    Milvus instance that the session, episode store, episodic memory, or
+    semantic memory configuration names, connecting to one it has not used
+    yet. A database that is only listed under `resources.databases` is not
+    checked. A project can select a store other than the deployment's; that
+    store is checked once the server has connected to it, as is any other
+    store the server holds a connection to. A SQLite database, including one
+    behind a SQLite vector store, is checked once the server has opened it,
+    because connecting creates its file. Embedders, language models, and
+    rerankers are not checked.
+
+    A store fails when its check fails or it does not answer within 5
+    seconds. Each store is required or optional. A required store is one a
+    default add or search, which names no memory types, on a new project
+    reaches: the session and episode store databases, the stores of the
+    deployment's long-term memory backend while episodic memory and
+    long-term memory are enabled, and semantic memory's storage and config
+    database while semantic memory is enabled. Every other checked store is
+    optional: the other backend's stores, the stores of a disabled section,
+    and a store the server holds a connection to that the configuration does
+    not name. Every replica shares these stores, so failing readiness on a
+    store only some requests use would refuse every request; such a store is
+    reported instead.
+
+    Answers 200 with status `healthy` when every store answers, 200 with
+    status `degraded` when only optional stores fail, and 503 with status
+    `unhealthy` when a required store fails. Branch on the status code; the
+    `stores` entries say which store failed and whether it is required.
+    Concurrent requests share one round of checks, and a finished round's
+    result is reused for about 2 seconds.
+
+    Use this endpoint as a readiness check. For a liveness check, use
+    `/api/v2/live`, which does not depend on the stores."""
+
+    LIVENESS_CHECK = """
+    Check that the server answers requests.
+
+    Always answers 200 while the server runs, without checking any store, so
+    a store outage does not make an orchestrator restart the server. Use
+    `/api/v2/ready` to check the stores."""
 
     # --- Configuration API Router Docs ---
 

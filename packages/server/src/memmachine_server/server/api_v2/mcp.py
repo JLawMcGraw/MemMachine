@@ -1,14 +1,16 @@
 """MCP tool implementations for MemMachine."""
 
+import asyncio
 import contextvars
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Self, cast
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastmcp import FastMCP
@@ -16,7 +18,6 @@ from fastmcp.server.http import StarletteWithLifespan
 from memmachine_common.api.spec import (
     AddMemoriesSpec,
     DeleteMemoriesSpec,
-    EpisodeIdT,
     FeatureIdT,
     MemoryMessage,
     SearchMemoriesSpec,
@@ -37,7 +38,11 @@ from memmachine_server.server.api_v2.service import (
     _delete_memories,
     _search_target_memories,
 )
-from memmachine_server.server.diagnostics import dump_traceback, install_sigusr1_handler
+from memmachine_server.server.diagnostics import (
+    dump_traceback,
+    install_sigusr1_handler,
+    report_event_loop_lag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +242,7 @@ class Params(BaseModel):
 
     def to_delete_memories_spec(
         self,
-        episodic_memory_uids: list[EpisodeIdT],
+        episodic_memory_uids: list[UUID],
         semantic_memory_uids: list[FeatureIdT],
     ) -> DeleteMemoriesSpec:
         """Convert to DeleteMemoriesSpec."""
@@ -307,8 +312,8 @@ class MemMachineFastMCP(FastMCP):
         super().__init__(*args, **kwargs)
 
     def get_app(self, path: str | None = None) -> ParamsContextMiddleware:
-        """Override to add authentication middleware."""
-        http_app = super().http_app(path=path)
+        """Build a stateless HTTP app with identity headers read on each request."""
+        http_app = super().http_app(path=path, stateless_http=True)
         return ParamsContextMiddleware(http_app)
 
 
@@ -361,7 +366,7 @@ async def initialize_resource() -> MemMachine:
 
 
 @asynccontextmanager
-async def global_memory_lifespan() -> AsyncIterator[None]:
+async def global_memory_lifespan() -> AsyncGenerator[None, None]:
     """
     Handle application startup and shutdown events.
 
@@ -390,7 +395,7 @@ async def shutdown_global_memory() -> None:
 
 
 @asynccontextmanager
-async def mcp_http_lifespan(application: FastAPI) -> AsyncIterator[None]:
+async def mcp_http_lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """
     Manage the combined lifespan of the main app and the MCP app.
 
@@ -406,7 +411,19 @@ async def mcp_http_lifespan(application: FastAPI) -> AsyncIterator[None]:
     install_sigusr1_handler()
     async with global_memory_lifespan(), mcp_app.lifespan(application):
         application.state.mem_machine = mem_machine
-        yield
+        # Lag is reported only while the worker serves, so blocking startup and
+        # shutdown work does not read as saturation.
+        event_loop_lag_reporting = asyncio.create_task(
+            report_event_loop_lag(
+                await ResourceManagerImpl.get_metrics_factory("prometheus")
+            )
+        )
+        try:
+            yield
+        finally:
+            event_loop_lag_reporting.cancel()
+            with suppress(asyncio.CancelledError):
+                await event_loop_lag_reporting
         dump_traceback()
 
 
@@ -548,7 +565,7 @@ async def mcp_search_memory(
 async def mcp_delete_memory(
     org_id: str = "",
     proj_id: str = "",
-    episodic_memory_uids: list[EpisodeIdT] | None = None,
+    episodic_memory_uids: list[UUID] | None = None,
     semantic_memory_uids: list[FeatureIdT] | None = None,
 ) -> McpResponse:
     """Delete specific memories from the user's memory store."""

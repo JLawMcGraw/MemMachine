@@ -19,6 +19,18 @@ First of all, install the MemMachine package if you haven't already:
 pip install memmachine-server
 ```
 
+To generate a configuration that uses an optional provider, install the
+matching extra before running the wizard: `qdrant`, `milvus` or `sqlite-vec`
+for a VectorStore backend, and `bedrock` for AWS Bedrock models. For example:
+
+```bash
+pip install "memmachine-server[milvus]"
+```
+
+The wizard offers a VectorStore backend only when its extra is installed. If
+you select Bedrock without the `bedrock` extra, the wizard still writes the
+configuration and warns you to install the extra before starting the server.
+
 Next, run the configuration wizard using the following command:
 
 ```bash
@@ -37,9 +49,20 @@ The wizard will prompt you for various configuration options, including:
 - **AWS Bedrock Settings**: If AWS Bedrock is selected, provide AWS credentials and region information.
 - **Server Settings**: Configure server-related settings such as host, port
 
-The wizard only supports Neo4j as the vector database at the moment.  The relational database
-is configured to use SQLite by default.  For users who wish to use other vector or relational databases,
-manual configuration of the `cfg.yml` file will be necessary after running the wizard.
+The wizard can generate an event-memory configuration backed by a VectorStore.
+If the Qdrant extra is installed, Qdrant is selected by default. If Qdrant is
+not installed but the Milvus extra is installed, Milvus is selected and the
+generated `uri` points at a Milvus server on `http://localhost:19530`. Without
+those optional extras, the wizard falls back to the local SQLiteVectorStore.
+The sqlite-vec store is never the default, even with the `sqlite-vec` extra
+installed, because it needs a host SQLite built with loadable-extension
+support.
+You can edit the generated `cfg.yml` afterward to point Milvus at another
+server or Zilliz Cloud by changing `uri`, `token`, and `db_name`.
+
+The relational database is configured to use SQLite by default. For users who
+wish to use other relational databases, manual configuration of the `cfg.yml`
+file will be necessary after running the wizard.
 
 By default, the configuration file will be available in `<HOME>/.config/memmachine/cfg.yml`.
 
@@ -59,8 +82,10 @@ Once all prompts are answered, the wizard will generate a `cfg.yml` file in
 `<HOME>/.config/memmachine/cfg.yml` by default.
 This file contains all the configuration settings needed to run MemMachine.
 
-You can now start the MemMachine server with the generated configuration:
+Once the configured databases are running, create their schema, then start
+the MemMachine server with the generated configuration:
 
 ```bash
+memmachine-server prepare
 memmachine-server
 ```

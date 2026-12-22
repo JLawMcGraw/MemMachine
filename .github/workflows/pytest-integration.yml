@@ -3,6 +3,8 @@ on:
   push:
     branches: [ main ]
   pull_request:
+    # ready_for_review is not a default type; it runs the checks a draft skipped.
+    types: [ opened, synchronize, reopened, ready_for_review ]
 
 permissions:
   contents: read
@@ -16,6 +18,8 @@ concurrency:
 
 jobs:
   integration-test:
+    # A draft pull request skips CI until it is marked ready for review.
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,10 +52,10 @@ jobs:
 
       - name: Test ${{ matrix.test-paths }} with python ${{ matrix.python-version }}
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
+          MEMMACHINE_TEST_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MEMMACHINE_TEST_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          MEMMACHINE_TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          MEMMACHINE_TEST_AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
             uv run --frozen --all-extras pytest ${{ matrix.test-paths }} -m integration --cov=memmachine_server

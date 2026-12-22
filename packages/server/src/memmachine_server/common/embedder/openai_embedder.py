@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import re
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -16,7 +15,7 @@ from memmachine_server.common.data_types import (
 )
 from memmachine_server.common.metrics_factory import MetricsFactory, OperationTracker
 from memmachine_server.common.utils import (
-    chunk_text_balanced,
+    chunk_text,
     cluster_texts,
     unflatten_like,
 )
@@ -61,6 +60,10 @@ class OpenAIEmbedderParams(BaseModel):
         default=None,
         description="An instance of MetricsFactory for collecting usage metrics.",
     )
+    batch_size: int | None = Field(
+        None,
+        description="Batch size for embedding requests.",
+    )
 
 
 class OpenAIEmbedder(Embedder):
@@ -72,20 +75,9 @@ class OpenAIEmbedder(Embedder):
         75000  # Assume at most 4 tokens per Unicode code point.
     )
 
-    # Tokens that cause 500 errors on text-embedding-3-small.
-    _SPECIAL_TOKEN_PATTERN = re.compile(
-        r"<\|endoftext\|>"
-        r"|<\|im_start\|>"
-        r"|<\|im_end\|>"
-        r"|<\|fim_prefix\|>"
-        r"|<\|fim_middle\|>"
-        r"|<\|fim_suffix\|>"
-        r"|<\|endofprompt\|>"
-    )
-
     def __init__(self, params: OpenAIEmbedderParams) -> None:
         """Initialize the OpenAI embedder with configuration parameters."""
-        super().__init__()
+        super().__init__(batch_size=params.batch_size)
 
         self._client = params.client
 
@@ -116,7 +108,7 @@ class OpenAIEmbedder(Embedder):
                 "Number of tokens used by requests to OpenAI embedder",
             )
 
-    async def ingest_embed(
+    async def _ingest_embed(
         self,
         inputs: list[Any],
         max_attempts: int = 1,
@@ -125,7 +117,7 @@ class OpenAIEmbedder(Embedder):
         async with self._tracker("ingest_embed"):
             return await self._embed(inputs, max_attempts)
 
-    async def search_embed(
+    async def _search_embed(
         self,
         queries: list[Any],
         max_attempts: int = 1,
@@ -145,17 +137,21 @@ class OpenAIEmbedder(Embedder):
         if max_attempts <= 0:
             raise ValueError("max_attempts must be a positive integer")
 
-        inputs = [
-            OpenAIEmbedder._SPECIAL_TOKEN_PATTERN.sub("", input_text) or "."
-            for input_text in inputs
-        ]
+        # The OpenAI API rejects empty inputs,
+        # and averaging over zero chunks is undefined.
+        inputs = [input_text or "." for input_text in inputs]
 
-        effective_max = (
-            self._max_input_length or self.max_total_input_length_per_request
+        # No chunk may exceed the per-request cap, or cluster_texts rejects it:
+        # a configured limit above the cap can never be honored.
+        effective_max = min(
+            self._max_input_length or self.max_total_input_length_per_request,
+            self.max_total_input_length_per_request,
         )
-        inputs_chunks = [
-            chunk_text_balanced(input_text, effective_max) for input_text in inputs
-        ]
+        # Greedy max-size chunks measured more faithful to the whole-text
+        # embedding than balanced chunks when combined with the
+        # length-weighted average below: most characters get the largest
+        # available context window.
+        inputs_chunks = [chunk_text(input_text, effective_max) for input_text in inputs]
 
         chunks = [chunk for input_chunks in inputs_chunks for chunk in input_chunks]
         chunk_clusters = cluster_texts(
@@ -199,10 +195,21 @@ class OpenAIEmbedder(Embedder):
             inputs_chunks,
         )
 
-        # Average chunk embeddings to get input embeddings.
+        # Average chunk embeddings to get input embeddings, weighting each
+        # chunk by its length: under mean pooling the whole-text embedding is
+        # approximately a length-weighted average of its chunks' embeddings,
+        # and greedy chunking makes chunk lengths uneven.
         return [
-            np.mean(chunk_embeddings, axis=0).astype(float).tolist()
-            for chunk_embeddings in inputs_chunk_embeddings
+            np.average(
+                chunk_embeddings,
+                axis=0,
+                weights=[max(len(chunk), 1) for chunk in input_chunks],
+            )
+            .astype(float)
+            .tolist()
+            for input_chunks, chunk_embeddings in zip(
+                inputs_chunks, inputs_chunk_embeddings, strict=True
+            )
         ]
 
     async def _embed_chunk_cluster(
@@ -314,7 +321,7 @@ class OpenAIEmbedder(Embedder):
                 f"Received embedding dimensionality {len(response.data[0].embedding)} "
                 f"does not match expected dimensionality {self._dimensions}"
             )
-            logger.exception(error_message)
+            logger.error(error_message)
             raise ExternalServiceAPIError(error_message)
 
         return [datum.embedding for datum in response.data]

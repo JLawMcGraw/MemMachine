@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 from memmachine_server.common.embedder import Embedder
 from memmachine_server.common.errors import InvalidEmbedderError
+from memmachine_server.common.optional_dependencies import requires_extra
 from memmachine_server.common.resource_manager.base_manager import BaseResourceManager
 
 if TYPE_CHECKING:
@@ -16,8 +16,6 @@ if TYPE_CHECKING:
         OpenAIEmbedderConf,
         SentenceTransformerEmbedderConf,
     )
-
-logger = logging.getLogger(__name__)
 
 
 class EmbedderManager(BaseResourceManager[Embedder]):
@@ -54,13 +52,13 @@ class EmbedderManager(BaseResourceManager[Embedder]):
         """Trigger lazy initialization of all embedders concurrently."""
         return await self.build_all_with_error_tracking(self.get_all_names())
 
-    async def get_embedder(self, name: str, validate: bool = False) -> Embedder:
+    async def get_embedder(self, name: str) -> Embedder:
         """Return a named embedder, building it on first access."""
-        return await self._get_resource_with_locking(name, validate=validate)
+        return await self._get_resource_with_locking(name)
 
-    async def _build_resource(self, name: str, validate: bool = False) -> Embedder:
+    async def _build_resource(self, name: str) -> Embedder:
         """Build an embedder by name."""
-        return await self._build_embedder(name, validate=validate)
+        return await self._build_embedder(name)
 
     def remove_embedder(self, name: str) -> bool:
         """
@@ -132,17 +130,7 @@ class EmbedderManager(BaseResourceManager[Embedder]):
         else:
             raise ValueError(f"Unknown embedder provider: {provider}")
 
-    @staticmethod
-    async def _validate_embedder(name: str, embedder: Embedder) -> None:
-        """Validate that the embedder is working."""
-        try:
-            logger.info("Validating embedder '%s' is working.", name)
-            _ = await embedder.search_embed(["a"])
-            logger.info("Embedder '%s' is valid.", name)
-        except Exception as e:
-            raise InvalidEmbedderError(f"embedder '{name}' is invalid. {e}") from e
-
-    async def _build_embedder(self, name: str, validate: bool) -> Embedder:
+    async def _build_embedder(self, name: str) -> Embedder:
         """Construct an embedder based on provider."""
         ret: Embedder | None = None
         if name in self.conf.amazon_bedrock:
@@ -153,20 +141,19 @@ class EmbedderManager(BaseResourceManager[Embedder]):
             ret = self._build_sentence_transformer_embedders(name)
         if ret is None:
             raise InvalidEmbedderError(f"Embedder with name {name} not found.")
-        if validate:
-            await self._validate_embedder(name, ret)
         return ret
 
     def _build_amazon_bedrock_embedders(self, name: str) -> Embedder:
         conf = self.conf.amazon_bedrock[name]
 
-        from botocore.config import Config
-        from langchain_aws import BedrockEmbeddings
+        with requires_extra("bedrock", f"Amazon Bedrock embedder '{name}'"):
+            from botocore.config import Config
+            from langchain_aws import BedrockEmbeddings
 
-        from memmachine_server.common.embedder.amazon_bedrock_embedder import (
-            AmazonBedrockEmbedder,
-            AmazonBedrockEmbedderParams,
-        )
+            from memmachine_server.common.embedder.amazon_bedrock_embedder import (
+                AmazonBedrockEmbedder,
+                AmazonBedrockEmbedderParams,
+            )
 
         client = BedrockEmbeddings(
             region_name=conf.region,
@@ -187,6 +174,7 @@ class EmbedderManager(BaseResourceManager[Embedder]):
             similarity_metric=conf.similarity_metric,
             max_input_length=conf.max_input_length,
             max_retry_interval_seconds=conf.max_retry_interval_seconds,
+            batch_size=conf.batch_size,
         )
         return AmazonBedrockEmbedder(params)
 
@@ -202,9 +190,14 @@ class EmbedderManager(BaseResourceManager[Embedder]):
 
         dimensions = conf.dimensions or 1536
 
+        # The OpenAI SDK rejects an empty api_key, but local OpenAI-compatible
+        # endpoints (Ollama, vLLM, etc.) don't require one — supply a
+        # placeholder so the client can be constructed.
+        api_key = conf.api_key.get_secret_value() or "EMPTY"
+
         params = OpenAIEmbedderParams(
             client=openai.AsyncOpenAI(
-                api_key=conf.api_key.get_secret_value(),
+                api_key=api_key,
                 base_url=conf.base_url,
             ),
             model=conf.model,
@@ -212,18 +205,20 @@ class EmbedderManager(BaseResourceManager[Embedder]):
             max_input_length=conf.max_input_length,
             max_retry_interval_seconds=conf.max_retry_interval_seconds,
             metrics_factory=conf.get_metrics_factory(),
+            batch_size=conf.batch_size,
         )
         return OpenAIEmbedder(params)
 
     def _build_sentence_transformer_embedders(self, name: str) -> Embedder:
         conf = self.conf.sentence_transformer[name]
 
-        from sentence_transformers import SentenceTransformer
+        with requires_extra("gpu", f"sentence-transformers embedder '{name}'"):
+            from sentence_transformers import SentenceTransformer
 
-        from memmachine_server.common.embedder.sentence_transformer_embedder import (
-            SentenceTransformerEmbedder,
-            SentenceTransformerEmbedderParams,
-        )
+            from memmachine_server.common.embedder.sentence_transformer_embedder import (
+                SentenceTransformerEmbedder,
+                SentenceTransformerEmbedderParams,
+            )
 
         model_name = conf.model
         sentence_transformer = SentenceTransformer(model_name)
@@ -232,5 +227,6 @@ class EmbedderManager(BaseResourceManager[Embedder]):
             model_name=model_name,
             sentence_transformer=sentence_transformer,
             max_input_length=conf.max_input_length,
+            batch_size=conf.batch_size,
         )
         return SentenceTransformerEmbedder(params)

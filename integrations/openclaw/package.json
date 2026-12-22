@@ -25,7 +25,9 @@
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "npm run clean && npm exec tsup",
+    "lint": "npm exec tsc -- --noEmit",
     "test": "node --experimental-vm-modules node_modules/.bin/jest",
+    "test:smoke": "npm run build && node tests/runtime-import-smoke.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
@@ -49,6 +51,11 @@
     "extensions": [
       "./dist/index.mjs"
     ]
+  },
+  "overrides": {
+    "axios": ">=1.15.0",
+    "fast-xml-parser": ">=5.7.0",
+    "uuid": ">=14.0.0"
   },
   "license": "Apache-2.0"
 }
